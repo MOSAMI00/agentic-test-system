@@ -11,7 +11,12 @@ from pathlib import Path
 import posixpath
 from typing import Dict, List, Optional, Set
 
-from agentic_test.analysis.ast_analyzer import PythonASTAnalyzer, normalize_repo_rel_posix
+from agentic_test.analysis.ast_analyzer import (
+    PythonASTAnalyzer,
+    _derive_module_name,
+    normalize_repo_rel_posix,
+)
+from agentic_test.analysis.dependency_graph import StaticDependencyGraph
 from agentic_test.analysis.discovery import TestDiscovery
 from agentic_test.analysis.git_service import GitService, ReferenceFileNotFoundError
 from agentic_test.core.models import (
@@ -85,6 +90,7 @@ class AnalysisService:
         )
 
         all_symbols: List[SymbolContract] = []
+        file_contents: Dict[str, str] = {}
         syntax_errors: List[str] = []
         diff_files = {hunk.file_path for hunk in diff_hunks}
         diff_files_norm = {normalize_repo_rel_posix(p, repo_path) for p in diff_files}
@@ -131,6 +137,8 @@ class AnalysisService:
                 if rel_norm in diff_files_norm:
                     has_diff_syntax_error = True
                 continue
+
+            file_contents[rel_norm] = content
 
             try:
                 symbols = analyzer.parse_symbols(
@@ -335,6 +343,37 @@ class AnalysisService:
                         modified_tests_set.add(t_rel)
         modified_test_files = tuple(sorted(modified_tests_set, key=lambda p: p.as_posix()))
 
+        # A-12a / A-12b: Build ephemeral static internal dependency graph without code execution
+        # or extra file/Git reads. Populate SymbolContract.dependencies (keeping all_symbols
+        # intact per Option C1) and compute bounded upstream indirect_affected_symbols (Option B1).
+        dep_graph = StaticDependencyGraph(
+            all_symbols=all_symbols,
+            file_contents=file_contents,
+            repo_path=repo_path,
+            source_roots=project_layout.source_roots,
+        )
+        all_symbols = dep_graph.populate_symbol_dependencies(all_symbols)
+        affected_symbols = dep_graph.populate_symbol_dependencies(affected_symbols)
+
+        renamed_old_modules: List[str] = sorted(
+            {
+                _derive_module_name(
+                    h.old_file_path,
+                    repo_path,
+                    source_roots=project_layout.source_roots,
+                )
+                for h in diff_hunks
+                if h.change_type == ChangeType.RENAMED
+                and h.old_file_path is not None
+                and h.old_file_path.suffix == ".py"
+            }
+        )
+        indirect_affected_symbols = dep_graph.resolve_upstream_impact(
+            affected_symbols=affected_symbols,
+            deleted_symbols=deleted_symbols,
+            renamed_old_modules=renamed_old_modules,
+        )
+
         # Snapshot is invalid if any file touched by the working-tree diff contains syntax errors
         is_valid = not has_diff_syntax_error
 
@@ -358,6 +397,7 @@ class AnalysisService:
             contract_changes=tuple(
                 sorted(contract_changes_list, key=lambda c: c.qualified_name)
             ),
+            indirect_affected_symbols=indirect_affected_symbols,
         )
 
     @staticmethod

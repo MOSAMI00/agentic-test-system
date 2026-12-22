@@ -140,6 +140,7 @@ def evaluate_precedence_rules(
     symbol_to_test_files: Dict[str, Set[Path]],
     deleted_symbols: Sequence[SymbolContract] = (),
     modified_test_files: Sequence[Path] = (),
+    indirect_affected_symbols: Sequence[SymbolContract] = (),
 ) -> RoutingDecision:
     """
     Evaluates precedence rules in strict authoritative priority order:
@@ -192,17 +193,22 @@ def evaluate_precedence_rules(
             deleted_uncovered.append(sym)
 
     modified_test_set: Set[Path] = set(modified_test_files)
+    indirect_covered_tests: Set[Path] = set()
+    for sym in indirect_affected_symbols:
+        if sym.qualified_name in positively_associated_symbols:
+            indirect_covered_tests.update(symbol_to_test_files.get(sym.qualified_name, set()))
 
     # Decision 1 & Deleted Callable handling when zero surviving affected symbols exist
     if len(affected_symbols) == 0:
         # Case A: Neither surviving nor deleted callable symbols exist
         if len(deleted_symbols) == 0:
-            if modified_test_set:
+            if modified_test_set or indirect_covered_tests:
+                combined_tests = modified_test_set | indirect_covered_tests
                 return RoutingDecision(
                     route=WorkflowRoute.ROUTE_TO_DOCKER_EXECUTION,
-                    rationale=f"Test-only modifications detected: executing {len(modified_test_set)} affected existing test file(s)",
+                    rationale=f"Test-only or indirect upstream modifications detected: executing {len(combined_tests)} affected existing test file(s)",
                     target_symbols=(),
-                    existing_tests_to_run=tuple(sorted(modified_test_set, key=lambda p: p.as_posix())),
+                    existing_tests_to_run=tuple(sorted(combined_tests, key=lambda p: p.as_posix())),
                 )
             return RoutingDecision(
                 route=WorkflowRoute.ROUTE_NO_OP,
@@ -213,7 +219,7 @@ def evaluate_precedence_rules(
 
         # Case B: Deleted callables possess positive static test associations (regression execution required)
         if len(deleted_covered) > 0:
-            tests_to_run: Set[Path] = set(modified_test_set)
+            tests_to_run: Set[Path] = set(modified_test_set) | indirect_covered_tests
             for sym in deleted_covered:
                 tests_to_run.update(symbol_to_test_files.get(sym.qualified_name, set()))
 
@@ -225,12 +231,13 @@ def evaluate_precedence_rules(
             )
 
         # Case C: All deleted callables are uncovered by existing tests (dead-code deletion)
-        if modified_test_set:
+        if modified_test_set or indirect_covered_tests:
+            combined_deleted_tests = modified_test_set | indirect_covered_tests
             return RoutingDecision(
                 route=WorkflowRoute.ROUTE_TO_DOCKER_EXECUTION,
-                rationale=f"Deleted callables have no associated tests; executing {len(modified_test_set)} modified existing test file(s)",
+                rationale=f"Deleted callables have no direct associated tests; executing {len(combined_deleted_tests)} modified or upstream regression test file(s)",
                 target_symbols=(),
-                existing_tests_to_run=tuple(sorted(modified_test_set, key=lambda p: p.as_posix())),
+                existing_tests_to_run=tuple(sorted(combined_deleted_tests, key=lambda p: p.as_posix())),
             )
         return RoutingDecision(
             route=WorkflowRoute.ROUTE_NO_OP,
@@ -241,7 +248,7 @@ def evaluate_precedence_rules(
 
     # Rule P3: All surviving affected symbols covered by existing tests
     if len(surviving_uncovered) == 0:
-        tests_to_run_p3: Set[Path] = set(modified_test_set)
+        tests_to_run_p3: Set[Path] = set(modified_test_set) | indirect_covered_tests
         for sym in surviving_covered:
             tests_to_run_p3.update(symbol_to_test_files.get(sym.qualified_name, set()))
         for sym in deleted_covered:
@@ -264,10 +271,10 @@ def evaluate_precedence_rules(
 
     # Rule P4: At least one surviving affected symbol lacks positive static test association
     # Target symbols: ONLY surviving uncovered affected symbols, ordered structurally.
-    # Deleted symbols are strictly excluded from target_symbols (INV-03 / Constraint 7).
+    # Deleted symbols and indirect upstream callers are strictly excluded from target_symbols (INV-03 / Constraint 7).
     ordered_target_symbols = order_symbols_structurally(surviving_uncovered)
 
-    regression_tests: Set[Path] = set(modified_test_set)
+    regression_tests: Set[Path] = set(modified_test_set) | indirect_covered_tests
     for sym in surviving_covered:
         regression_tests.update(symbol_to_test_files.get(sym.qualified_name, set()))
     for sym in deleted_covered:

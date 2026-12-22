@@ -137,6 +137,10 @@ class RepositorySnapshot(BaseModel):
         default_factory=tuple,
         description="Advisory baseline-to-current contract drift records for surviving symbols (A-13).",
     )
+    indirect_affected_symbols: Tuple[SymbolContract, ...] = Field(
+        default_factory=tuple,
+        description="Bounded upstream callers impacted indirectly by affected, deleted, or renamed symbols (A-12b).",
+    )
 
 
 class WorkflowRoute(str, Enum):

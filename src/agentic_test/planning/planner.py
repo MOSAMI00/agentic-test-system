@@ -71,7 +71,11 @@ class ExecutionPlanner:
         if bootstrap:
             all_actionable_symbols = list(snapshot.all_symbols)
         else:
-            all_actionable_symbols = list(snapshot.affected_symbols) + list(snapshot.deleted_symbols)
+            all_actionable_symbols = (
+                list(snapshot.affected_symbols)
+                + list(snapshot.deleted_symbols)
+                + list(snapshot.indirect_affected_symbols)
+            )
 
         # Collect static associations for actionable symbols
         if all_actionable_symbols and snapshot.existing_test_files:
@@ -111,6 +115,7 @@ class ExecutionPlanner:
                 symbol_to_test_files=symbol_to_test_files,
                 deleted_symbols=snapshot.deleted_symbols,
                 modified_test_files=snapshot.modified_test_files,
+                indirect_affected_symbols=snapshot.indirect_affected_symbols,
             )
 
         # Calculate cryptographic decision hash
