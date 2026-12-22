@@ -1292,3 +1292,101 @@ def test_recovery_no_duplicate_checkpoints_or_artifacts(
     step_indices = [cp.step_index for cp in checkpoints]
     assert step_indices == [0, 1, 2, 7]
     assert len(step_indices) == len(set(step_indices))
+
+
+def test_engine_invalid_snapshot_stops_before_planning_and_marks_failed(
+    tmp_path: Path, repo: SQLiteRepository, event_store: SQLiteEventStore
+) -> None:
+    """A-07b: Invalid snapshot stops immediately at report_node with final_status=FAILED."""
+    run_id = "run-invalid-snap"
+    invalid_snapshot = _make_snapshot(repo_path=tmp_path).model_copy(
+        update={
+            "is_valid": False,
+            "syntax_errors": ("src/pkg/calc.py: SyntaxError: invalid syntax",),
+        }
+    )
+    mock_analysis = MagicMock(analyze=MagicMock(return_value=invalid_snapshot))
+    mock_planner = MagicMock()
+    mock_gen = MagicMock()
+    mock_exec = MagicMock()
+
+    engine = WorkflowEngine(
+        repository=repo,
+        event_store=event_store,
+        analysis_service=mock_analysis,
+        planner=mock_planner,
+        generation_service=mock_gen,
+        execution_service=mock_exec,
+    )
+
+    final_state = engine.run(_make_state(run_id=run_id, repo_path=tmp_path))
+
+    assert final_state.final_status == "FAILED"
+    assert final_state.plan is None
+    assert final_state.error_message is not None
+    assert "src/pkg/calc.py" in final_state.error_message
+    mock_planner.plan.assert_not_called()
+    mock_gen.generate.assert_not_called()
+    mock_exec.execute_candidates.assert_not_called()
+    mock_exec.execute_regression_baseline.assert_not_called()
+
+    run_rec = repo.get_run(run_id)
+    assert run_rec is not None
+    assert run_rec.final_status == "FAILED"
+    assert "src/pkg/calc.py" in (run_rec.error_message or "")
+
+    report_path = tmp_path / ".agentic_test" / "runs" / run_id / "report.md"
+    assert report_path.is_file()
+    report_text = report_path.read_text(encoding="utf-8")
+    assert "FAILED" in report_text
+    assert "src/pkg/calc.py" in report_text
+
+
+def test_recovery_from_step_1_invalid_snapshot_stops_at_report_node(
+    tmp_path: Path, repo: SQLiteRepository, event_store: SQLiteEventStore
+) -> None:
+    """A-07b: Resuming a non-terminal Step 1 checkpoint with is_valid=False routes to report_node."""
+    run_id = "run-resume-invalid"
+    invalid_snapshot = _make_snapshot(repo_path=tmp_path).model_copy(
+        update={
+            "is_valid": False,
+            "syntax_errors": ("tests/test_calc.py: SyntaxError: bad test",),
+        }
+    )
+    state_1 = _make_state(run_id=run_id, repo_path=tmp_path, snapshot=invalid_snapshot)
+
+    repo.save_run(
+        run_id=run_id,
+        repo_path=tmp_path,
+        current_commit="c1",
+        base_commit="c0",
+        branch_name="main",
+        final_status="RUNNING",
+    )
+    repo.save_checkpoint(state=state_1, step_index=1, node_name="ingest_and_analyze_node")
+
+    mock_planner = MagicMock()
+    mock_gen = MagicMock()
+    mock_exec = MagicMock()
+    engine = WorkflowEngine(
+        repository=repo,
+        event_store=event_store,
+        planner=mock_planner,
+        generation_service=mock_gen,
+        execution_service=mock_exec,
+    )
+
+    final_state = resume_run(run_id, engine)
+
+    assert final_state.final_status == "FAILED"
+    assert final_state.plan is None
+    assert final_state.error_message is not None
+    assert "tests/test_calc.py" in final_state.error_message
+    mock_planner.plan.assert_not_called()
+    mock_gen.generate.assert_not_called()
+    mock_exec.execute_candidates.assert_not_called()
+    mock_exec.execute_regression_baseline.assert_not_called()
+
+    run_rec = repo.get_run(run_id)
+    assert run_rec is not None
+    assert run_rec.final_status == "FAILED"

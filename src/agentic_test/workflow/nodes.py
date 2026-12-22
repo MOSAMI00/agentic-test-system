@@ -34,8 +34,22 @@ def ingest_and_analyze_node(
     """
     Ingests and analyzes target repository AST and Git metadata.
     Populates state.snapshot with an immutable RepositorySnapshot.
+    Marks final_status='FAILED' with error_message when the snapshot is invalid (A-07b).
     """
     snapshot: RepositorySnapshot = analysis_service.analyze(state.repo_path)
+    if not snapshot.is_valid:
+        details = (
+            "; ".join(snapshot.syntax_errors)
+            if snapshot.syntax_errors
+            else "Repository snapshot marked invalid."
+        )
+        return state.model_copy(
+            update={
+                "snapshot": snapshot,
+                "final_status": "FAILED",
+                "error_message": f"Analysis failed for decision-critical input(s): {details}",
+            }
+        )
     return state.model_copy(update={"snapshot": snapshot})
 
 
@@ -221,9 +235,22 @@ def diagnose_failure_node(
 def report_node(state: WorkflowState) -> WorkflowState:
     """
     Finalizes workflow run status and exports run artifacts.
-    Sets final_status to 'COMPLETED' while preserving all existing state data.
+    Preserves final_status='FAILED' on analysis or prior failure (A-07b);
+    otherwise sets final_status to 'COMPLETED' while preserving all existing state data.
     """
-    completed_state = state.model_copy(update={"final_status": "COMPLETED"})
+    is_invalid_snapshot = state.snapshot is not None and not state.snapshot.is_valid
+    if state.final_status == "FAILED" or is_invalid_snapshot:
+        updates: Dict[str, object] = {"final_status": "FAILED"}
+        if is_invalid_snapshot and not state.error_message:
+            details = (
+                "; ".join(state.snapshot.syntax_errors)
+                if state.snapshot and state.snapshot.syntax_errors
+                else "Repository snapshot marked invalid."
+            )
+            updates["error_message"] = f"Analysis failed for decision-critical input(s): {details}"
+        completed_state = state.model_copy(update=updates)
+    else:
+        completed_state = state.model_copy(update={"final_status": "COMPLETED"})
     try:
         from agentic_test.reporting.exporter import export_run_artifacts
         export_run_artifacts(completed_state)

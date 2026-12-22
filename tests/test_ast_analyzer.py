@@ -589,3 +589,53 @@ def test_git_diff_replacement_single_line(tmp_path: Path) -> None:
     assert "mod.func_a" in affected
     assert "mod.func_b" not in affected
 
+
+def test_resolve_affected_symbols_exact_repo_relative_path_no_suffix_match() -> None:
+    """A-06b: utils.py must never cross-match src/pkg/utils.py in either direction."""
+    analyzer = PythonASTAnalyzer()
+    root_sym = SymbolContract(
+        qualified_name="utils.root_fn",
+        symbol_type=SymbolType.FUNCTION,
+        file_path=Path("utils.py"),
+        line_range=(1, 5),
+        signature="def root_fn()",
+        is_affected=False,
+    )
+    nested_sym = SymbolContract(
+        qualified_name="pkg.utils.nested_fn",
+        symbol_type=SymbolType.FUNCTION,
+        file_path=Path("src/pkg/utils.py"),
+        line_range=(1, 5),
+        signature="def nested_fn()",
+        is_affected=False,
+    )
+
+    hunk_root = DiffHunk(
+        file_path=Path("utils.py"),
+        old_start=1,
+        old_lines=2,
+        new_start=1,
+        new_lines=2,
+        change_type=ChangeType.MODIFIED,
+        content="@@ -1,2 +1,2 @@\n-def root_fn():\n+def root_fn():\n",
+    )
+    affected_root = analyzer.resolve_affected_symbols([root_sym, nested_sym], [hunk_root])
+    assert [s.qualified_name for s in affected_root] == ["utils.root_fn"]
+
+    hunk_nested = DiffHunk(
+        file_path=Path("src/pkg/utils.py"),
+        old_start=1,
+        old_lines=2,
+        new_start=1,
+        new_lines=2,
+        change_type=ChangeType.MODIFIED,
+        content="@@ -1,2 +1,2 @@\n-def nested_fn():\n+def nested_fn():\n",
+    )
+    affected_nested = analyzer.resolve_affected_symbols([root_sym, nested_sym], [hunk_nested])
+    assert [s.qualified_name for s in affected_nested] == ["pkg.utils.nested_fn"]
+
+    # Normalized dot-segment path matches the exact same canonical repo-relative path
+    assert PythonASTAnalyzer._paths_match(Path("./utils.py"), Path("utils.py")) is True
+    assert PythonASTAnalyzer._paths_match(Path("utils.py"), Path("src/pkg/utils.py")) is False
+    assert PythonASTAnalyzer._paths_match(Path("src/pkg/utils.py"), Path("utils.py")) is False
+

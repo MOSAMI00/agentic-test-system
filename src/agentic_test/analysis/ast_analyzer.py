@@ -6,10 +6,25 @@ Enforces INV-01 and INV-02: Zero target application code execution during parsin
 
 import ast
 from pathlib import Path
+import posixpath
 from typing import List, Optional, Set, Tuple
 
 from agentic_test.core.models import DiffHunk, SymbolContract, SymbolType
 from agentic_test.core.protocols.analyzer import CodeAnalyzer, SyntaxParsingError
+
+
+def normalize_repo_rel_posix(path: Path, root_path: Optional[Path] = None) -> str:
+    """
+    Normalizes a file path to its canonical repository-relative POSIX representation
+    for exact path comparison (A-06b). Never matches by basename or suffix.
+    """
+    candidate = path
+    if candidate.is_absolute() and root_path is not None:
+        try:
+            candidate = candidate.resolve().relative_to(root_path.resolve())
+        except ValueError:
+            pass
+    return posixpath.normpath(candidate.as_posix())
 
 
 def _derive_module_name(file_path: Path, root_path: Optional[Path] = None) -> str:
@@ -294,8 +309,8 @@ class PythonASTAnalyzer(CodeAnalyzer):
             is_affected = False
             sym_start, sym_end = symbol.line_range
             for hunk in diff_hunks:
-                # Compare file paths by path object or relative posix match
-                if not self._paths_match(symbol.file_path, hunk.file_path):
+                # Compare exact normalized repository-relative POSIX paths (A-06b)
+                if not self._paths_match(symbol.file_path, hunk.file_path, self._root_path):
                     continue
 
                 added_lines, deletion_boundaries, has_evidence = self._extract_hunk_changes(hunk)
@@ -342,10 +357,9 @@ class PythonASTAnalyzer(CodeAnalyzer):
         return affected_symbols
 
     @staticmethod
-    def _paths_match(path1: Path, path2: Path) -> bool:
-        """Determines whether two paths refer to the same relative file."""
-        if path1 == path2:
-            return True
-        p1_posix = path1.as_posix()
-        p2_posix = path2.as_posix()
-        return p1_posix == p2_posix or p1_posix.endswith("/" + p2_posix) or p2_posix.endswith("/" + p1_posix)
+    def _paths_match(path1: Path, path2: Path, root_path: Optional[Path] = None) -> bool:
+        """
+        Determines whether two paths refer to the exact same normalized
+        repository-relative file (A-06b). Does not match by basename or suffix.
+        """
+        return normalize_repo_rel_posix(path1, root_path) == normalize_repo_rel_posix(path2, root_path)

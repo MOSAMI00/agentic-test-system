@@ -58,6 +58,12 @@ class ExecutionPlanner:
             Frozen ExecutionPlan containing selected route, target symbols,
             existing regression tests to run, rationale, and decision hash.
         """
+        if not snapshot.is_valid:
+            details = "; ".join(snapshot.syntax_errors) if snapshot.syntax_errors else "invalid snapshot"
+            raise ValueError(
+                f"Cannot plan execution for invalid RepositorySnapshot (A-07b): {details}"
+            )
+
         positively_associated_symbols: Set[str] = set()
         symbol_to_test_files: Dict[str, Set[Path]] = defaultdict(set)
 

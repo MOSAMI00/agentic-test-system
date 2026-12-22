@@ -20,6 +20,7 @@ from agentic_test.storage.events import SQLiteEventStore
 from agentic_test.storage.repository import CheckpointRecord, RunRecord, SQLiteRepository
 from agentic_test.validation.pipeline import ValidationPipeline
 from agentic_test.workflow.edges import (
+    route_after_analysis,
     route_after_execution,
     route_after_planning,
     route_after_validation,
@@ -50,7 +51,7 @@ def _resolve_resume_node(checkpoint: CheckpointRecord, state: WorkflowState) -> 
     if step == 0:
         return "ingest_and_analyze_node"
     elif step == 1:
-        return "plan_execution_node"
+        return route_after_analysis(state)
     elif step == 2:
         return route_after_planning(state)
     elif step == 3:
@@ -239,7 +240,7 @@ class WorkflowRecoveryService:
                             else self.engine._current_run.route_selected,
                             started_at=self.engine._current_run.started_at,
                             completed_at=datetime.now(timezone.utc),
-                            final_status="COMPLETED",
+                            final_status="FAILED" if state.final_status == "FAILED" else "COMPLETED",
                             error_message=state.error_message,
                         )
 

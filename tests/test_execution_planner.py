@@ -1151,3 +1151,17 @@ def test_evaluate_bootstrap_rules_direct() -> None:
     assert decision.existing_tests_to_run == (test_file,)
 
 
+def test_planner_rejects_invalid_snapshot(tmp_path: Path) -> None:
+    """A-07b: ExecutionPlanner.plan must refuse snapshots with is_valid=False."""
+    invalid_snapshot = _make_snapshot(repo_path=tmp_path).model_copy(
+        update={
+            "is_valid": False,
+            "syntax_errors": ("src/pkg/calc.py: Syntax error",),
+        }
+    )
+    planner = ExecutionPlanner()
+
+    with pytest.raises(ValueError, match="invalid RepositorySnapshot"):
+        planner.plan(invalid_snapshot)
+
+

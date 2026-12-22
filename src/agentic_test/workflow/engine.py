@@ -20,6 +20,7 @@ from agentic_test.storage.events import SQLiteEventStore
 from agentic_test.storage.repository import RunRecord, SQLiteRepository
 from agentic_test.validation.pipeline import ValidationPipeline
 from agentic_test.workflow.edges import (
+    route_after_analysis,
     route_after_execution,
     route_after_planning,
     route_after_validation,
@@ -136,7 +137,7 @@ class WorkflowEngine:
     def _resolve_next_node(self, current_node: str, state: WorkflowState) -> Optional[str]:
         """Evaluates static transitions and conditional edge routers."""
         if current_node == "ingest_and_analyze_node":
-            return "plan_execution_node"
+            return route_after_analysis(state)
 
         elif current_node == "plan_execution_node":
             return route_after_planning(state)
@@ -313,7 +314,7 @@ class WorkflowEngine:
                             else self._current_run.route_selected,
                             started_at=self._current_run.started_at,
                             completed_at=datetime.now(timezone.utc),
-                            final_status="COMPLETED",
+                            final_status="FAILED" if state.final_status == "FAILED" else "COMPLETED",
                             error_message=state.error_message,
                         )
 

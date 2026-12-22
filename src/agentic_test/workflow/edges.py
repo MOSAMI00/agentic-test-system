@@ -10,6 +10,19 @@ from agentic_test.core.models import ValidationStatus, WorkflowRoute
 from agentic_test.core.state import WorkflowState
 
 
+def route_after_analysis(state: WorkflowState) -> str:
+    """
+    Evaluates repository snapshot validity after static analysis (A-07b).
+
+    Transitions:
+    - snapshot.is_valid is False -> report_node (stop before planning, generation, and execution)
+    - snapshot is valid (or absent) -> plan_execution_node
+    """
+    if state.snapshot is not None and not state.snapshot.is_valid:
+        return "report_node"
+    return "plan_execution_node"
+
+
 def route_after_planning(state: WorkflowState) -> str:
     """
     Evaluates execution plan route to determine next workflow node.

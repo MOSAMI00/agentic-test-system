@@ -406,6 +406,8 @@ def test_analysis_service_diff_syntax_error_sets_is_valid_false(sample_git_repo:
     assert "calc.py" in snapshot.syntax_errors[0]
     # No symbols extracted from malformed file
     assert len(snapshot.affected_symbols) == 0
+    # A-07a: Malformed current file must NOT fabricate deleted_symbols
+    assert snapshot.deleted_symbols == ()
     # Decision A: snapshot is marked invalid
     assert snapshot.is_valid is False
 
@@ -555,6 +557,416 @@ def test_analysis_service_populates_all_symbols(sample_git_repo: Path) -> None:
     all_names = {s.qualified_name for s in snapshot.all_symbols}
     assert "pkg.calc.add" in all_names
     assert "pkg.calc.multiply" in all_names
+
+
+def test_analysis_service_exact_path_matching_untouched_root_utils_syntax_error(tmp_path: Path) -> None:
+    """
+    A-06b: A pre-existing syntax error in untouched root utils.py must NOT invalidate
+    the snapshot when src/pkg/utils.py is modified (no suffix cross-matching).
+    """
+    repo_dir = tmp_path / "same_basename_repo"
+    repo_dir.mkdir()
+    repo = Repo.init(repo_dir)
+
+    nested_dir = repo_dir / "src" / "pkg"
+    nested_dir.mkdir(parents=True)
+
+    root_utils = repo_dir / "utils.py"
+    root_utils.write_text("def broken_root(:\n", encoding="utf-8")
+
+    nested_utils = nested_dir / "utils.py"
+    nested_utils.write_text("def helper(x: int) -> int:\n    return x + 1\n", encoding="utf-8")
+
+    repo.index.add(["utils.py", "src/pkg/utils.py"])
+    repo.index.commit("Initial commit")
+
+    # Modify ONLY src/pkg/utils.py
+    nested_utils.write_text("def helper(x: int) -> int:\n    return x + 2\n", encoding="utf-8")
+
+    snapshot = AnalysisService().analyze(repo_dir)
+    assert snapshot.is_valid is True
+    assert any("utils.py" in e for e in snapshot.syntax_errors)
+    assert [s.qualified_name for s in snapshot.affected_symbols] == ["pkg.utils.helper"]
+
+
+def test_analysis_service_reference_read_failure_reported_without_fake_deletion(tmp_path: Path) -> None:
+    """
+    A-07a: Reference-version read failure must be reported separately, must NOT fabricate
+    deleted_symbols for the failing file, must invalidate the snapshot, and must preserve
+    confirmed deletions from other valid files.
+    """
+    from unittest.mock import MagicMock
+    from agentic_test.core.models import RepositoryValidationError
+
+    repo_dir = tmp_path / "ref_read_fail_repo"
+    repo_dir.mkdir()
+    repo = Repo.init(repo_dir)
+    src_dir = repo_dir / "src" / "pkg"
+    src_dir.mkdir(parents=True)
+
+    file_ok = src_dir / "valid.py"
+    file_ok.write_text("def keep() -> int:\n    return 1\n\ndef gone() -> int:\n    return 2\n", encoding="utf-8")
+    file_bad = src_dir / "unreadable_ref.py"
+    file_bad.write_text("def orig() -> int:\n    return 3\n", encoding="utf-8")
+    repo.index.add(["src/pkg/valid.py", "src/pkg/unreadable_ref.py"])
+    repo.index.commit("Baseline")
+
+    file_ok.write_text("def keep() -> int:\n    return 1\n", encoding="utf-8")
+    file_bad.write_text("def renamed() -> int:\n    return 4\n", encoding="utf-8")
+
+    real_git = GitService(repo_dir)
+    orig_get = real_git.get_file_content_at_commit
+
+    def patched_get(commit_sha: str, rel_path: Path) -> str:
+        if rel_path.as_posix() == "src/pkg/unreadable_ref.py":
+            raise RepositoryValidationError("git show failed for reference blob")
+        return orig_get(commit_sha, rel_path)
+
+    wrapped_git = MagicMock(wraps=real_git)
+    wrapped_git.get_file_content_at_commit.side_effect = patched_get
+
+    snapshot = AnalysisService(git_service=wrapped_git).analyze(repo_dir)
+    assert snapshot.is_valid is False
+    assert any("unreadable_ref.py" in e and "[base:" in e for e in snapshot.syntax_errors)
+    deleted_names = {s.qualified_name for s in snapshot.deleted_symbols}
+    assert "pkg.valid.gone" in deleted_names
+    assert not any("unreadable_ref" in name for name in deleted_names)
+
+
+def test_analysis_service_reference_parse_failure_reported_without_fake_deletion(tmp_path: Path) -> None:
+    """
+    A-07a: Reference-version parse failure must be reported separately, must NOT fabricate
+    deleted_symbols for that file, must invalidate the snapshot, and must preserve confirmed
+    deletions from other valid files.
+    """
+    repo_dir = tmp_path / "ref_parse_fail_repo"
+    repo_dir.mkdir()
+    repo = Repo.init(repo_dir)
+    src_dir = repo_dir / "src" / "pkg"
+    src_dir.mkdir(parents=True)
+
+    file_ok = src_dir / "valid.py"
+    file_ok.write_text("def keep() -> int:\n    return 1\n\ndef gone() -> int:\n    return 2\n", encoding="utf-8")
+    file_bad = src_dir / "broken_ref.py"
+    file_bad.write_text("def broken_in_base(:\n", encoding="utf-8")
+    repo.index.add(["src/pkg/valid.py", "src/pkg/broken_ref.py"])
+    repo.index.commit("Baseline with broken reference file")
+
+    file_ok.write_text("def keep() -> int:\n    return 1\n", encoding="utf-8")
+    file_bad.write_text("def fixed_now() -> int:\n    return 5\n", encoding="utf-8")
+
+    snapshot = AnalysisService().analyze(repo_dir)
+    assert snapshot.is_valid is False
+    assert any("broken_ref.py" in e and "[base:" in e for e in snapshot.syntax_errors)
+    deleted_names = {s.qualified_name for s in snapshot.deleted_symbols}
+    assert "pkg.valid.gone" in deleted_names
+    assert not any("broken_ref" in name for name in deleted_names)
+
+
+def test_analysis_service_changed_test_file_syntax_error_invalidates_snapshot(sample_git_repo: Path) -> None:
+    """A-18a: A parse failure in a changed test file invalidates the snapshot."""
+    test_file = sample_git_repo / "tests" / "test_calc.py"
+    test_file.write_text("def test_add(:\n    assert True\n", encoding="utf-8")
+
+    snapshot = AnalysisService().analyze(sample_git_repo)
+    assert snapshot.is_valid is False
+    assert any("test_calc.py" in e for e in snapshot.syntax_errors)
+    assert snapshot.affected_symbols == ()
+
+
+def test_analysis_service_changed_conftest_syntax_error_invalidates_snapshot(sample_git_repo: Path) -> None:
+    """A-18a: A parse failure in a changed conftest.py invalidates the snapshot without duplicate error."""
+    conftest_file = sample_git_repo / "tests" / "conftest.py"
+    conftest_file.write_text("import pytest\n@pytest.fixture\ndef broken(:\n", encoding="utf-8")
+
+    snapshot = AnalysisService().analyze(sample_git_repo)
+    assert snapshot.is_valid is False
+    conftest_errors = [e for e in snapshot.syntax_errors if "conftest.py" in e]
+    assert len(conftest_errors) == 1
+
+
+def test_analysis_service_unchanged_test_file_syntax_error_stays_warning(sample_git_repo: Path) -> None:
+    """A-18a: A parse failure in an unchanged test file records a warning without invalidating."""
+    repo = Repo(sample_git_repo)
+    legacy_test = sample_git_repo / "tests" / "test_legacy.py"
+    legacy_test.write_text("def test_broken(:\n", encoding="utf-8")
+    repo.index.add(["tests/test_legacy.py"])
+    repo.index.commit("Add pre-existing broken test")
+
+    # Modify ONLY src/pkg/calc.py (valid)
+    calc_file = sample_git_repo / "src" / "pkg" / "calc.py"
+    calc_file.write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b + 0\n\n"
+        "def multiply(a: int, b: int) -> int:\n    return a * b\n",
+        encoding="utf-8",
+    )
+
+    # Compare explicitly against HEAD so tests/test_legacy.py is unchanged (HEAD~1 default is A-01a)
+    snapshot = AnalysisService().analyze(sample_git_repo, base_commit=repo.head.commit.hexsha)
+    assert snapshot.is_valid is True
+    assert any("test_legacy.py" in e for e in snapshot.syntax_errors)
+    assert [s.qualified_name for s in snapshot.affected_symbols] == ["pkg.calc.add"]
+
+
+def test_analysis_service_a18a_blocks_out_of_repo_test_read_and_checks_normal_changed_test(
+    tmp_path: Path,
+) -> None:
+    """
+    A-18a boundary safeguard: Out-of-repository test paths (traversal or symlink) are never
+    read, while an ordinary changed test file is still statically syntax-checked.
+    An in-scope changed test path that fails the boundary check invalidates the snapshot.
+    """
+    from unittest.mock import MagicMock
+    from agentic_test.core.models import ChangeType, DiffHunk
+
+    outside_secret = tmp_path / "outside_secret_test.py"
+    outside_secret.write_text("raise RuntimeError('should never be read')\nINVALID(:syntax", encoding="utf-8")
+
+    repo_dir = tmp_path / "boundary_repo"
+    repo_dir.mkdir()
+    repo = Repo.init(repo_dir)
+    tests_dir = repo_dir / "tests"
+    tests_dir.mkdir()
+    normal_test = tests_dir / "test_ok.py"
+    normal_test.write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    repo.index.add(["tests/test_ok.py"])
+    repo.index.commit("Initial")
+
+    # Ordinary changed test file with syntax error -> still checked and invalidates snapshot
+    normal_test.write_text("def test_ok(:\n    assert True\n", encoding="utf-8")
+    snap_normal = AnalysisService().analyze(repo_dir)
+    assert snap_normal.is_valid is False
+    assert any("test_ok.py" in e and "Syntax error" in e for e in snap_normal.syntax_errors)
+
+    # Restore normal_test and test out-of-repo traversal path (deterministic on all OSes)
+    normal_test.write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    traversal_rel = Path("../outside_secret_test.py")
+
+    real_git = GitService(repo_dir)
+    wrapped_git = MagicMock(wraps=real_git)
+    wrapped_git.list_existing_test_files.return_value = [Path("tests/test_ok.py"), traversal_rel]
+    wrapped_git.compute_diff.return_value = [
+        DiffHunk(
+            file_path=traversal_rel,
+            old_start=0,
+            old_lines=0,
+            new_start=1,
+            new_lines=1,
+            change_type=ChangeType.ADDED,
+            content="@@ -0,0 +1,1 @@\n+x\n",
+        )
+    ]
+
+    snap_traversal = AnalysisService(git_service=wrapped_git).analyze(repo_dir)
+    assert snap_traversal.is_valid is False
+    assert any("outside permitted repository boundary" in e for e in snap_traversal.syntax_errors)
+    assert not any("Syntax error" in e for e in snap_traversal.syntax_errors)
+
+    # Also test real symlink escape when OS permits symlink creation
+    link_path = tests_dir / "test_link_escape.py"
+    symlink_created = False
+    try:
+        link_path.symlink_to(outside_secret)
+        symlink_created = True
+    except OSError:
+        symlink_created = False
+
+    if symlink_created:
+        link_rel = Path("tests/test_link_escape.py")
+        wrapped_git_sym = MagicMock(wraps=real_git)
+        wrapped_git_sym.list_existing_test_files.return_value = [Path("tests/test_ok.py"), link_rel]
+        wrapped_git_sym.compute_diff.return_value = [
+            DiffHunk(
+                file_path=link_rel,
+                old_start=0,
+                old_lines=0,
+                new_start=1,
+                new_lines=1,
+                change_type=ChangeType.ADDED,
+                content="@@ -0,0 +1,1 @@\n+x\n",
+            )
+        ]
+        snap_sym = AnalysisService(git_service=wrapped_git_sym).analyze(repo_dir)
+        assert snap_sym.is_valid is False
+        assert any("outside permitted repository boundary" in e for e in snap_sym.syntax_errors)
+        assert not any("Syntax error" in e for e in snap_sym.syntax_errors)
+
+
+def test_analysis_service_modified_file_with_surviving_affected_symbol_and_ref_read_failure(
+    tmp_path: Path,
+) -> None:
+    """
+    A-07a / A-07b: Even when a MODIFIED file has a known surviving affected symbol,
+    a reference-version read failure must record the cause, infer no deletion for that
+    file, invalidate the snapshot, and preserve confirmed deletions from valid files.
+    """
+    from unittest.mock import MagicMock
+    from agentic_test.core.models import RepositoryValidationError
+
+    repo_dir = tmp_path / "mod_surviving_ref_read_fail"
+    repo_dir.mkdir()
+    repo = Repo.init(repo_dir)
+    src_dir = repo_dir / "src" / "pkg"
+    src_dir.mkdir(parents=True)
+
+    file_valid = src_dir / "valid.py"
+    file_valid.write_text("def keep() -> int:\n    return 1\n\ndef gone() -> int:\n    return 2\n", encoding="utf-8")
+    file_mod = src_dir / "calc.py"
+    file_mod.write_text("def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
+    repo.index.add(["src/pkg/valid.py", "src/pkg/calc.py"])
+    repo.index.commit("Baseline")
+
+    file_valid.write_text("def keep() -> int:\n    return 1\n", encoding="utf-8")
+    file_mod.write_text("def add(a: int, b: int) -> int:\n    return a + b + 1\n", encoding="utf-8")
+
+    real_git = GitService(repo_dir)
+    orig_get = real_git.get_file_content_at_commit
+
+    def patched_get(commit_sha: str, rel_path: Path) -> str:
+        if rel_path.as_posix() == "src/pkg/calc.py":
+            raise RepositoryValidationError("git show failed for modified calc.py")
+        return orig_get(commit_sha, rel_path)
+
+    wrapped_git = MagicMock(wraps=real_git)
+    wrapped_git.get_file_content_at_commit.side_effect = patched_get
+
+    snapshot = AnalysisService(git_service=wrapped_git).analyze(repo_dir)
+    assert snapshot.is_valid is False
+    assert [s.qualified_name for s in snapshot.affected_symbols] == ["pkg.calc.add"]
+    assert any("calc.py" in e and "[base:" in e for e in snapshot.syntax_errors)
+    deleted_names = {s.qualified_name for s in snapshot.deleted_symbols}
+    assert "pkg.valid.gone" in deleted_names
+    assert not any("calc" in name for name in deleted_names)
+
+
+def test_analysis_service_modified_file_with_surviving_affected_symbol_and_ref_parse_failure(
+    tmp_path: Path,
+) -> None:
+    """
+    A-07a / A-07b: Even when a MODIFIED file has a known surviving affected symbol,
+    a reference-version parse failure must record the cause, infer no deletion for that
+    file, invalidate the snapshot, and preserve confirmed deletions from valid files.
+    """
+    repo_dir = tmp_path / "mod_surviving_ref_parse_fail"
+    repo_dir.mkdir()
+    repo = Repo.init(repo_dir)
+    src_dir = repo_dir / "src" / "pkg"
+    src_dir.mkdir(parents=True)
+
+    file_valid = src_dir / "valid.py"
+    file_valid.write_text("def keep() -> int:\n    return 1\n\ndef gone() -> int:\n    return 2\n", encoding="utf-8")
+    file_mod = src_dir / "calc.py"
+    file_mod.write_text("def broken_in_base(:\n", encoding="utf-8")
+    repo.index.add(["src/pkg/valid.py", "src/pkg/calc.py"])
+    repo.index.commit("Baseline with broken calc.py")
+
+    file_valid.write_text("def keep() -> int:\n    return 1\n", encoding="utf-8")
+    file_mod.write_text("def add(a: int, b: int) -> int:\n    return a + b + 1\n", encoding="utf-8")
+
+    snapshot = AnalysisService().analyze(repo_dir)
+    assert snapshot.is_valid is False
+    assert [s.qualified_name for s in snapshot.affected_symbols] == ["pkg.calc.add"]
+    assert any("calc.py" in e and "[base:" in e for e in snapshot.syntax_errors)
+    deleted_names = {s.qualified_name for s in snapshot.deleted_symbols}
+    assert "pkg.valid.gone" in deleted_names
+    assert not any("calc" in name for name in deleted_names)
+
+
+def test_analysis_service_a18a_blocks_traversal_conftest_read(tmp_path: Path) -> None:
+    """
+    A-18a conftest.py boundary safeguard: A changed conftest.py traversal path outside
+    the repository boundary entering via analyzable_files must not be read, must record
+    the refusal reason, must infer no deletion, and must invalidate the snapshot.
+    """
+    from unittest.mock import MagicMock
+    from agentic_test.core.models import ChangeType, DiffHunk
+
+    outside_conftest = tmp_path / "conftest.py"
+    outside_conftest.write_text("INVALID(:syntax\n", encoding="utf-8")
+
+    repo_dir = tmp_path / "conftest_traversal_repo"
+    repo_dir.mkdir()
+    repo = Repo.init(repo_dir)
+    tests_dir = repo_dir / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_ok.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    repo.index.add(["tests/test_ok.py"])
+    repo.index.commit("Initial")
+
+    traversal_rel = Path("../conftest.py")
+    real_git = GitService(repo_dir)
+    wrapped_git = MagicMock(wraps=real_git)
+    wrapped_git.compute_diff.return_value = [
+        DiffHunk(
+            file_path=traversal_rel,
+            old_start=0,
+            old_lines=0,
+            new_start=1,
+            new_lines=1,
+            change_type=ChangeType.ADDED,
+            content="@@ -0,0 +1,1 @@\n+x\n",
+        )
+    ]
+
+    snap_traversal = AnalysisService(git_service=wrapped_git).analyze(repo_dir)
+    assert snap_traversal.is_valid is False
+    assert snap_traversal.deleted_symbols == ()
+    assert any(
+        "conftest.py" in e and "outside permitted repository boundary" in e
+        for e in snap_traversal.syntax_errors
+    )
+    assert not any("Syntax error" in e for e in snap_traversal.syntax_errors)
+
+
+def test_analysis_service_a18a_blocks_symlink_conftest_read(tmp_path: Path) -> None:
+    """
+    A-18a conftest.py boundary safeguard: A changed symlinked conftest.py pointing outside
+    the repository boundary entering via analyzable_files must not be read, must record
+    the refusal reason, must infer no deletion, and must invalidate the snapshot.
+    """
+    from unittest.mock import MagicMock
+    from agentic_test.core.models import ChangeType, DiffHunk
+
+    outside_conftest = tmp_path / "conftest.py"
+    outside_conftest.write_text("INVALID(:syntax\n", encoding="utf-8")
+
+    repo_dir = tmp_path / "conftest_symlink_repo"
+    repo_dir.mkdir()
+    repo = Repo.init(repo_dir)
+    tests_dir = repo_dir / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_ok.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    repo.index.add(["tests/test_ok.py"])
+    repo.index.commit("Initial")
+
+    link_path = tests_dir / "conftest.py"
+    try:
+        link_path.symlink_to(outside_conftest)
+    except OSError:
+        pytest.skip("OS does not permit creating symlinks in this environment")
+
+    real_git = GitService(repo_dir)
+    link_rel = Path("tests/conftest.py")
+    wrapped_git_sym = MagicMock(wraps=real_git)
+    wrapped_git_sym.compute_diff.return_value = [
+        DiffHunk(
+            file_path=link_rel,
+            old_start=0,
+            old_lines=0,
+            new_start=1,
+            new_lines=1,
+            change_type=ChangeType.ADDED,
+            content="@@ -0,0 +1,1 @@\n+x\n",
+        )
+    ]
+    snap_sym = AnalysisService(git_service=wrapped_git_sym).analyze(repo_dir)
+    assert snap_sym.is_valid is False
+    assert snap_sym.deleted_symbols == ()
+    assert any(
+        "tests" in e and "conftest.py" in e and "outside permitted repository boundary" in e
+        for e in snap_sym.syntax_errors
+    )
+    assert not any("Syntax error" in e for e in snap_sym.syntax_errors)
 
 
 

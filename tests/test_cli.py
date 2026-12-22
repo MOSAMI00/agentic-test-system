@@ -579,3 +579,19 @@ def test_cli_run_bootstrap_mode(runner: CliRunner, git_repo: Path, db_path: Path
     assert len(events) == 1
     assert events[0].payload == {"offline": True, "bootstrap": True, "max_targets": 3}
 
+
+def test_cli_run_diff_syntax_error_exits_1_with_failed_status(
+    runner: CliRunner, git_repo: Path, db_path: Path
+) -> None:
+    """A-07b: CLI run on a repo with a diff-touched syntax error exits 1 with FAILED and cause."""
+    (git_repo / "app.py").write_text("def broken(:\n", encoding="utf-8")
+
+    result = runner.invoke(
+        app,
+        ["run", "--repo", str(git_repo), "--db", str(db_path), "--offline"],
+    )
+
+    assert result.exit_code == 1
+    assert "FAILED" in result.stdout
+    assert "app.py" in result.stdout
+
