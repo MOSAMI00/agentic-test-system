@@ -171,11 +171,11 @@ def test_a17a_property_setter_deleter_names_deletion_and_discovery_compat(tmp_pa
     assert "account.Account.balance.setter" in qnames
     assert "account.Account.balance.deleter" in qnames
 
-    # sanitize_identifier and TestDiscovery handle .setter / .deleter cleanly
+    # sanitize_identifier handles .setter / .deleter cleanly; TestDiscovery scans tests without error
     assert sanitize_identifier("account.Account.balance.setter") == "account_Account_balance_setter"
     discovery = TestDiscovery(repo_root=repo_dir)
-    # Must not raise on accessor qualified names
-    _ = discovery.analyze_associations(test_file, symbols)
+    conv = discovery.scan_test_conventions(test_files=(test_file,))
+    assert conv.mocking_style in ("unittest.mock", "pytest-mock", "monkeypatch", "mixed")
 
     # Deleting @balance.setter records account.Account.balance.setter in deleted_symbols
     acc_code_v2 = (

@@ -13,6 +13,7 @@ from agentic_test.core.models import (
     ExecutionPlan,
     SymbolContract,
     TestCandidate,
+    TestConventions,
     ValidationStatus,
 )
 from agentic_test.core.protocols.llm import LLMService
@@ -55,6 +56,7 @@ class GenerationService:
         self,
         plan: ExecutionPlan,
         diff_hunks: Sequence[DiffHunk] = (),
+        test_conventions: Optional[TestConventions] = None,
     ) -> List[TestCandidate]:
         """
         Generates TestCandidate instances strictly for plan.target_symbols.
@@ -69,6 +71,7 @@ class GenerationService:
                 target_symbol=target_symbol,
                 run_id=effective_run_id,
                 diff_hunks=diff_hunks,
+                test_conventions=test_conventions,
             )
             candidates.append(candidate)
 
@@ -79,6 +82,7 @@ class GenerationService:
         target_symbol: SymbolContract,
         run_id: str,
         diff_hunks: Sequence[DiffHunk] = (),
+        test_conventions: Optional[TestConventions] = None,
     ) -> TestCandidate:
         """
         Synthesizes and repairs a test candidate for an individual symbol.
@@ -92,6 +96,8 @@ class GenerationService:
                 target_symbol=target_symbol,
                 repo_root=self._repo_root,
                 diff_hunks=diff_hunks,
+                test_conventions=test_conventions,
+                test_file_path=test_file_path,
             )
         except ContextBudgetExceededError as err:
             return TestCandidate(

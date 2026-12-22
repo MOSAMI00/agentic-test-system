@@ -83,6 +83,31 @@ class ProjectLayout(BaseModel):
     test_paths: Tuple[Path, ...] = ()
 
 
+class FixtureSummary(BaseModel):
+    """
+    Immutable static summary of a @pytest.fixture discovered in conftest.py (A-11b, D-01=M1).
+    """
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    scope: str = "function"
+    params: Tuple[str, ...] = Field(default_factory=tuple)
+    return_annotation: Optional[str] = None
+    docstring_summary: Optional[str] = None
+    source_file: Path
+
+
+class TestConventions(BaseModel):
+    """
+    Immutable repository-level static test conventions extracted without code execution (A-11b).
+    """
+    __test__ = False
+    model_config = ConfigDict(frozen=True)
+
+    mocking_style: Literal["unittest.mock", "pytest-mock", "monkeypatch", "mixed"] = "unittest.mock"
+    available_fixtures: Tuple[FixtureSummary, ...] = Field(default_factory=tuple)
+
+
 class ContractChange(BaseModel):
     """
     Immutable baseline-to-current contract drift evidence for a surviving symbol (A-13).
@@ -144,6 +169,10 @@ class RepositorySnapshot(BaseModel):
     indirect_affected_symbols: Tuple[SymbolContract, ...] = Field(
         default_factory=tuple,
         description="Bounded upstream callers impacted indirectly by affected, deleted, or renamed symbols (A-12b).",
+    )
+    test_conventions: TestConventions = Field(
+        default_factory=TestConventions,
+        description="Static repository test conventions (mocking style and conftest fixtures, A-11b).",
     )
 
 

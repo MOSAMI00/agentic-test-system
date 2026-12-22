@@ -8,13 +8,14 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 from pydantic import BaseModel, ConfigDict, Field
 
-from agentic_test.core.models import DiffHunk, SymbolContract
+from agentic_test.core.models import DiffHunk, FixtureSummary, SymbolContract, TestConventions
 from agentic_test.core.paths import is_safe_repo_file, read_python_source
 from agentic_test.core.protocols.llm import LLMService
 from agentic_test.generation.exceptions import ContextBudgetExceededError
 
 
 DEFAULT_MAX_TOKEN_BUDGET: int = 4000
+MAX_PROMPT_FIXTURES: int = 15
 
 SYSTEM_INSTRUCTION: str = (
     "You are an expert Python test engineer generating robust, isolated pytest unit tests. "
@@ -54,6 +55,8 @@ class GenerationContext(BaseModel):
     source_code: str
     dependencies: Tuple[str, ...] = Field(default_factory=tuple)
     existing_test_samples: Tuple[str, ...] = Field(default_factory=tuple)
+    fixture_signatures: Tuple[str, ...] = Field(default_factory=tuple)
+    mocking_style: Optional[str] = None
     token_count: int = 0
 
 
@@ -89,6 +92,8 @@ class ContextAssembler:
         diff_hunks: Sequence[DiffHunk] = (),
         existing_test_samples: Sequence[str] = (),
         source_code_override: Optional[str] = None,
+        test_conventions: Optional[TestConventions] = None,
+        test_file_path: Optional[Path] = None,
     ) -> GenerationContext:
         """
         Assembles, sanitizes, and validates context for the given target symbol.
@@ -108,6 +113,10 @@ class ContextAssembler:
         diff_content = mask_secrets(diff_text)
         dependencies = tuple(mask_secrets(d) for d in target_symbol.dependencies)
         test_samples = tuple(mask_secrets(s) for s in existing_test_samples)
+        fixture_signatures, mocking_style = self._prepare_conventions(
+            test_conventions=test_conventions,
+            test_file_path=test_file_path,
+        )
 
         # 4. Multi-tier progressive pruning against token budget
         return self._prune_and_package(
@@ -116,6 +125,62 @@ class ContextAssembler:
             source_code=source_code,
             dependencies=dependencies,
             test_samples=test_samples,
+            fixture_signatures=fixture_signatures,
+            mocking_style=mocking_style,
+        )
+
+    @staticmethod
+    def _is_fixture_visible(fixture: FixtureSummary, candidate_test_path: Optional[Path]) -> bool:
+        """True when fixture's conftest.py directory is at root or an ancestor of candidate_test_path."""
+        src_parent = fixture.source_file.parent.as_posix().strip("/")
+        if src_parent in ("", "."):
+            return True
+        if candidate_test_path is None:
+            return True
+        cand_parent = candidate_test_path.parent.as_posix().strip("/")
+        if cand_parent in ("", "."):
+            return False
+        return cand_parent == src_parent or cand_parent.startswith(f"{src_parent}/")
+
+    @classmethod
+    def _prepare_conventions(
+        cls,
+        test_conventions: Optional[TestConventions],
+        test_file_path: Optional[Path],
+    ) -> Tuple[Tuple[str, ...], Optional[str]]:
+        if test_conventions is None:
+            return (), None
+        visible: List[str] = []
+        for fix in test_conventions.available_fixtures:
+            if not cls._is_fixture_visible(fix, test_file_path):
+                continue
+            params_str = ", ".join(fix.params)
+            ret_str = f" -> {fix.return_annotation}" if fix.return_annotation else ""
+            doc_str = f"  # {fix.docstring_summary}" if fix.docstring_summary else ""
+            line = f"{fix.name}({params_str}){ret_str} [scope={fix.scope}]{doc_str}"
+            visible.append(mask_secrets(line))
+            if len(visible) >= MAX_PROMPT_FIXTURES:
+                break
+        return tuple(visible), test_conventions.mocking_style
+
+    @staticmethod
+    def _format_mocking_guidance(mocking_style: Optional[str]) -> Optional[str]:
+        if mocking_style is None:
+            return None
+        if mocking_style == "pytest-mock":
+            style_hint = "Repository mocking style: pytest-mock (prefer the `mocker` fixture)."
+        elif mocking_style == "monkeypatch":
+            style_hint = "Repository mocking style: pytest `monkeypatch` fixture."
+        elif mocking_style == "mixed":
+            style_hint = (
+                "Repository mocking style: mixed (unittest.mock / pytest-mock / monkeypatch; "
+                "match local test conventions)."
+            )
+        else:
+            style_hint = "Repository mocking style: unittest.mock (prefer unittest.mock.patch/MagicMock)."
+        return (
+            f"{style_hint} Security Gate-2 constraint: never generate direct filesystem writes "
+            "(including tmp_path.write_text), shell execution, or network calls."
         )
 
     def _extract_symbol_source(
@@ -164,17 +229,25 @@ class ContextAssembler:
         source_code: str,
         dependencies: Tuple[str, ...],
         test_samples: Tuple[str, ...],
+        fixture_signatures: Tuple[str, ...] = (),
+        mocking_style: Optional[str] = None,
     ) -> GenerationContext:
         """
         Applies 3-tier pruning:
-        - Tier 1: Prune test samples and dependencies.
+        - Tier 1: Prune test samples, dependencies, fixture conventions, and mocking hint.
         - Tier 2: Prune docstrings from source code.
         - Tier 3: Core invariant (target symbol source + diff content).
         Raises ContextBudgetExceededError if minimal core exceeds budget.
         """
         # Baseline full candidate
         candidate_prompt = self._build_prompt_text(
-            target_symbol, diff_content, source_code, dependencies, test_samples
+            target_symbol,
+            diff_content,
+            source_code,
+            dependencies,
+            test_samples,
+            fixture_signatures,
+            mocking_style,
         )
         total_tokens = self.estimate_tokens(candidate_prompt)
 
@@ -185,14 +258,24 @@ class ContextAssembler:
                 source_code=source_code,
                 dependencies=dependencies,
                 existing_test_samples=test_samples,
+                fixture_signatures=fixture_signatures,
+                mocking_style=mocking_style,
                 token_count=total_tokens,
             )
 
-        # Tier 1 Pruning: Drop test samples and dependencies
+        # Tier 1 Pruning: Drop test samples, dependencies, and test conventions
         dependencies = ()
         test_samples = ()
+        fixture_signatures = ()
+        mocking_style = None
         candidate_prompt = self._build_prompt_text(
-            target_symbol, diff_content, source_code, dependencies, test_samples
+            target_symbol,
+            diff_content,
+            source_code,
+            dependencies,
+            test_samples,
+            fixture_signatures,
+            mocking_style,
         )
         total_tokens = self.estimate_tokens(candidate_prompt)
 
@@ -203,13 +286,21 @@ class ContextAssembler:
                 source_code=source_code,
                 dependencies=dependencies,
                 existing_test_samples=test_samples,
+                fixture_signatures=fixture_signatures,
+                mocking_style=mocking_style,
                 token_count=total_tokens,
             )
 
         # Tier 2 Pruning: Prune docstrings from source code
         source_code_no_docstrings = self._strip_docstrings(source_code)
         candidate_prompt = self._build_prompt_text(
-            target_symbol, diff_content, source_code_no_docstrings, dependencies, test_samples
+            target_symbol,
+            diff_content,
+            source_code_no_docstrings,
+            dependencies,
+            test_samples,
+            fixture_signatures,
+            mocking_style,
         )
         total_tokens = self.estimate_tokens(candidate_prompt)
 
@@ -220,6 +311,8 @@ class ContextAssembler:
                 source_code=source_code_no_docstrings,
                 dependencies=dependencies,
                 existing_test_samples=test_samples,
+                fixture_signatures=fixture_signatures,
+                mocking_style=mocking_style,
                 token_count=total_tokens,
             )
 
@@ -244,6 +337,8 @@ class ContextAssembler:
         source_code: str,
         dependencies: Tuple[str, ...],
         test_samples: Tuple[str, ...],
+        fixture_signatures: Tuple[str, ...] = (),
+        mocking_style: Optional[str] = None,
     ) -> str:
         """Constructs full prompt representation for token estimation."""
         parts = [
@@ -255,6 +350,13 @@ class ContextAssembler:
         ]
         if dependencies:
             parts.append(f"Dependencies:\n" + "\n".join(f"- {d}" for d in dependencies))
+        mock_guidance = self._format_mocking_guidance(mocking_style)
+        if mock_guidance:
+            parts.append(mock_guidance)
+        if fixture_signatures:
+            parts.append(
+                "Available Pytest Fixtures:\n" + "\n".join(f"- {f}" for f in fixture_signatures)
+            )
         if test_samples:
             parts.append(f"Existing Test Samples:\n" + "\n---\n".join(test_samples))
         return "\n\n".join(parts)
@@ -267,4 +369,6 @@ class ContextAssembler:
             context.source_code,
             context.dependencies,
             context.existing_test_samples,
+            context.fixture_signatures,
+            context.mocking_style,
         )

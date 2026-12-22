@@ -10,12 +10,9 @@ from pathlib import Path
 from typing import Optional, Sequence, Tuple
 import pytest
 
-from agentic_test.analysis.discovery import (
-    AssociationClassification,
-    EvidenceKind,
-    StaticAssociation,
-    TestDiscovery,
-)
+from dataclasses import dataclass
+from enum import Enum
+
 from agentic_test.core.models import (
     BaselineCoverageMap,
     ChangeType,
@@ -35,24 +32,29 @@ from agentic_test.planning.rules import (
 )
 
 
-class MockTestDiscovery(TestDiscovery):
-    """Mock TestDiscovery for isolated deterministic rule testing."""
+class AssociationClassification(str, Enum):
+    STATICALLY_ASSOCIATED = "STATICALLY_ASSOCIATED"
+    UNKNOWN = "UNKNOWN"
+    UNSUPPORTED = "UNSUPPORTED"
 
-    def __init__(self, associations_to_return: Sequence[StaticAssociation]) -> None:
-        super().__init__()
-        self._associations = tuple(associations_to_return)
 
-    def analyze_associations(
-        self,
-        test_file: Path,
-        target_symbols: Sequence[SymbolContract],
-        repo_root: Optional[Path] = None,
-    ) -> Tuple[StaticAssociation, ...]:
-        # Return only associations matching the requested test_file (if specified)
-        return tuple(
-            a for a in self._associations
-            if a.test_file_path.name == test_file.name or a.test_file_path == test_file
-        )
+class EvidenceKind(str, Enum):
+    DIRECT_CALL = "DIRECT_CALL"
+    EXTERNAL_FIXTURE = "EXTERNAL_FIXTURE"
+    EXPLICIT_MOCK_DISQUALIFIED = "EXPLICIT_MOCK_DISQUALIFIED"
+
+
+@dataclass(frozen=True)
+class StaticAssociation:
+    target_symbol: str
+    test_file_path: Path
+    classification: AssociationClassification
+    evidence_kind: EvidenceKind
+    reason: str
+    test_case_name: Optional[str] = None
+    call_line_number: Optional[int] = None
+    is_path_mirrored: bool = False
+    is_name_correlated: bool = False
 
 
 

@@ -164,6 +164,8 @@ class AnalysisService:
             if self._is_test_or_support_file(f, existing_test_set, project_layout, repo_path):
                 test_and_support_candidates.add(f)
 
+        parsed_test_asts: Dict[str, ast.Module] = {}
+        conftest_files: List[Path] = []
         test_files_to_check = sorted(
             f
             for f in test_and_support_candidates
@@ -171,6 +173,8 @@ class AnalysisService:
         )
         for rel_path in test_files_to_check:
             rel_norm = normalize_repo_rel_posix(rel_path, repo_path)
+            if rel_path.name == "conftest.py":
+                conftest_files.append(rel_path)
             if not is_safe_repo_file(repo_path, rel_path):
                 syntax_errors.append(
                     f"{rel_path}: Refused to read test file outside permitted repository boundary."
@@ -189,7 +193,8 @@ class AnalysisService:
                 continue
 
             try:
-                ast.parse(test_content, filename=str(rel_path))
+                parsed_tree = ast.parse(test_content, filename=str(rel_path))
+                parsed_test_asts[rel_norm] = parsed_tree
             except SyntaxError as err:
                 syntax_errors.append(f"{rel_path}: Syntax error parsing {rel_path}: {err}")
                 if rel_norm in diff_files_norm:
@@ -376,6 +381,19 @@ class AnalysisService:
             renamed_old_modules=renamed_old_modules,
         )
 
+        # A-11b: Reuse A-18a parsed ASTs to statically extract conftest fixtures & mocking conventions.
+        test_discovery = (
+            self._test_discovery
+            if self._test_discovery is not None
+            else TestDiscovery(repo_root=repo_path)
+        )
+        test_conventions = test_discovery.scan_test_conventions(
+            repo_path=repo_path,
+            test_files=existing_test_files,
+            conftest_files=conftest_files,
+            pre_parsed_asts=parsed_test_asts,
+        )
+
         # Snapshot is invalid if any file touched by the working-tree diff contains syntax errors
         is_valid = not has_diff_syntax_error
 
@@ -400,6 +418,7 @@ class AnalysisService:
                 sorted(contract_changes_list, key=lambda c: c.qualified_name)
             ),
             indirect_affected_symbols=indirect_affected_symbols,
+            test_conventions=test_conventions,
         )
 
     @staticmethod

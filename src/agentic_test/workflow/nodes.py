@@ -102,8 +102,18 @@ def generate_tests_node(
     """
     if state.plan is None:
         raise ValueError("ExecutionPlan is required for generate_tests_node")
-    if state.snapshot is not None and state.snapshot.diff_hunks:
-        generated = generation_service.generate(state.plan, diff_hunks=state.snapshot.diff_hunks)
+    if state.snapshot is not None:
+        if state.snapshot.diff_hunks:
+            generated = generation_service.generate(
+                state.plan,
+                diff_hunks=state.snapshot.diff_hunks,
+                test_conventions=state.snapshot.test_conventions,
+            )
+        else:
+            generated = generation_service.generate(
+                state.plan,
+                test_conventions=state.snapshot.test_conventions,
+            )
     else:
         generated = generation_service.generate(state.plan)
     return state.model_copy(update={"candidates": tuple(generated)})

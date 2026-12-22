@@ -151,15 +151,13 @@ def test_a19a_option_a_rejects_external_and_intra_repo_symlinks(tmp_path: Path) 
     assert any("ext_link.py" in e and "outside permitted repository boundary" in e for e in snap.syntax_errors)
     assert not any("leak" in s.qualified_name for s in snap.all_symbols)
 
-    # TestDiscovery.analyze_associations refuses leaf symlink with explicit repo_root
-    sym = SymbolContract(
-        qualified_name="real.real",
-        symbol_type=SymbolType.FUNCTION,
-        file_path=Path("src/real.py"),
-        line_range=(1, 2),
-        signature="def real() -> int",
+    # TestDiscovery.scan_test_conventions refuses leaf symlink with explicit repo_root (A-19a)
+    assert (
+        TestDiscovery()
+        .scan_test_conventions(repo_path=repo_dir, conftest_files=(test_link,))
+        .available_fixtures
+        == ()
     )
-    assert TestDiscovery().analyze_associations(test_link, [sym], repo_root=repo_dir) == ()
 
     # ContextAssembler falls back to signature without reading external symlink
     ext_sym = SymbolContract(
@@ -350,13 +348,6 @@ def test_a19a_test_discovery_direct_calls_fail_closed_without_repo_root(
 ) -> None:
     test_file = tmp_path / "test_calc.py"
     test_file.write_text("from calc import add\ndef test_add(): assert add(1, 2) == 3\n", encoding="utf-8")
-    sym = SymbolContract(
-        qualified_name="calc.add",
-        symbol_type=SymbolType.FUNCTION,
-        file_path=Path("calc.py"),
-        line_range=(1, 2),
-        signature="def add(a: int, b: int) -> int",
-    )
 
     read_calls = 0
 
@@ -367,12 +358,9 @@ def test_a19a_test_discovery_direct_calls_fail_closed_without_repo_root(
 
     monkeypatch.setattr("agentic_test.analysis.discovery.read_python_source", fail_if_read)
 
-    discovery = TestDiscovery(target_symbols=[sym])
+    discovery = TestDiscovery()
     with pytest.raises(ValueError, match="repo_root"):
-        discovery.analyze_associations(test_file, [sym])
-
-    with pytest.raises(ValueError, match="repo_root"):
-        discovery.extract_tested_symbols(test_file)
+        discovery.scan_test_conventions(test_files=(test_file,))
 
     assert read_calls == 0
 
@@ -381,47 +369,35 @@ def test_a19a_test_discovery_enforces_root_and_parent_symlink_confinement(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from datetime import datetime, timezone
-    from agentic_test.core.models import RepositorySnapshot
-
     repo_dir = tmp_path / "confined_repo"
     real_tests = repo_dir / "tests"
     real_tests.mkdir(parents=True)
     outside_dir = tmp_path / "outside_tests"
     outside_dir.mkdir()
 
-    valid_test = real_tests / "test_valid.py"
-    valid_test.write_text(
-        "from calc import add\ndef test_add(): assert add(1, 2) == 3\n",
+    valid_conf = real_tests / "conftest.py"
+    valid_conf.write_text(
+        "import pytest\n@pytest.fixture\ndef sample_fix(): return 1\n",
         encoding="utf-8",
     )
-    outside_test = outside_dir / "test_secret.py"
-    outside_test.write_text(
-        "from calc import add\ndef test_secret(): assert add(1, 2) == 3\n",
+    outside_conf = outside_dir / "conftest.py"
+    outside_conf.write_text(
+        "import pytest\n@pytest.fixture\ndef secret_fix(): return 2\n",
         encoding="utf-8",
     )
 
-    sym = SymbolContract(
-        qualified_name="calc.add",
-        symbol_type=SymbolType.FUNCTION,
-        file_path=Path("calc.py"),
-        line_range=(1, 2),
-        signature="def add(a: int, b: int) -> int",
-        is_affected=True,
-    )
-
-    # Valid root-bound reads succeed via both direct entry points
-    discovery = TestDiscovery(target_symbols=[sym], repo_root=repo_dir)
-    assert len(discovery.analyze_associations(valid_test, [sym])) == 1
-    assert discovery.extract_tested_symbols(valid_test) == ["calc.add"]
+    # Valid root-bound scan succeeds
+    discovery = TestDiscovery(repo_root=repo_dir)
+    conv_valid = discovery.scan_test_conventions(conftest_files=(valid_conf,))
+    assert [f.name for f in conv_valid.available_fixtures] == ["sample_fix"]
 
     # Create parent-dir symlink and intra-repo file symlink when OS permits
     linked_parent = repo_dir / "linked_parent"
-    intra_link = real_tests / "test_intra.py"
+    intra_link = real_tests / "conftest_intra.py"
     symlinks_created = False
     try:
         linked_parent.symlink_to(outside_dir, target_is_directory=True)
-        intra_link.symlink_to(valid_test)
+        intra_link.symlink_to(valid_conf)
         symlinks_created = True
     except OSError:
         symlinks_created = False
@@ -437,54 +413,21 @@ def test_a19a_test_discovery_enforces_root_and_parent_symlink_confinement(
     monkeypatch.setattr("agentic_test.analysis.discovery.read_python_source", spy_reader)
 
     # Outside absolute path and traversal are rejected before reading
-    assert discovery.analyze_associations(outside_test, [sym]) == ()
-    assert discovery.extract_tested_symbols(outside_test) == []
-    assert discovery.analyze_associations(Path("../outside_tests/test_secret.py"), [sym]) == ()
-    assert discovery.extract_tested_symbols(Path("../outside_tests/test_secret.py")) == []
+    assert discovery.scan_test_conventions(conftest_files=(outside_conf,)).available_fixtures == ()
+    assert discovery.scan_test_conventions(conftest_files=(Path("../outside_tests/conftest.py"),)).available_fixtures == ()
     assert read_paths == []
 
     if not symlinks_created:
         pytest.skip("OS does not permit creating symlinks in this environment")
 
-    parent_symlink_test = linked_parent / "test_secret.py"
-    assert discovery.analyze_associations(parent_symlink_test, [sym]) == ()
-    assert discovery.extract_tested_symbols(parent_symlink_test) == []
-    assert discovery.analyze_associations(intra_link, [sym]) == ()
-    assert discovery.extract_tested_symbols(intra_link) == []
+    parent_symlink_conf = linked_parent / "conftest.py"
+    assert discovery.scan_test_conventions(conftest_files=(parent_symlink_conf,)).available_fixtures == ()
+    assert discovery.scan_test_conventions(conftest_files=(intra_link,)).available_fixtures == ()
     assert read_paths == []
 
-    # Pure in-memory ExecutionPlanner no longer reads test files from disk (A-11c / U-01),
-    # while direct TestDiscovery.analyze_associations still enforces repository confinement.
-    assert len(discovery.analyze_associations(Path("tests/test_valid.py"), [sym])) == 1
-    assert len(read_paths) == 1
-    planner = ExecutionPlanner()
-    snap_unsafe = RepositorySnapshot(
-        repo_path=repo_dir,
-        current_commit="1" * 40,
-        base_commit="0" * 40,
-        branch_name="main",
-        tracked_files=(),
-        existing_test_files=(
-            Path("linked_parent/test_secret.py"),
-            Path("tests/test_intra.py"),
-            Path("tests/test_missing.py"),
-        ),
-        source_tree_hash="a" * 64,
-        is_valid=True,
-        created_at=datetime.now(timezone.utc),
-        diff_hunks=(
-            DiffHunk(
-                file_path=Path("calc.py"),
-                old_start=1,
-                old_lines=2,
-                new_start=1,
-                new_lines=2,
-                change_type=ChangeType.MODIFIED,
-                content="@@ -1,2 +1,2 @@\n+x\n",
-            ),
-        ),
-        affected_symbols=(sym,),
-    )
-    plan_unsafe = planner.plan(snap_unsafe)
-    assert plan_unsafe.existing_tests_to_run == ()
+    # Valid in-repo read reaches reader once
+    assert [
+        f.name
+        for f in discovery.scan_test_conventions(conftest_files=(Path("tests/conftest.py"),)).available_fixtures
+    ] == ["sample_fix"]
     assert len(read_paths) == 1
