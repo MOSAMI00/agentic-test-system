@@ -282,10 +282,9 @@ def test_a02c_root_scoped_exclusions_and_pyvenv_cfg(tmp_path: Path) -> None:
     # Anywhere exclusions remain excluded at any depth
     assert is_excluded_path(Path("src/pkg/__pycache__/a.py"), repo_root=repo_dir) is True
 
-    # Repo beneath host /build/ directory discovers tests normally
+    # Repo beneath host /build/ directory discovers tests normally as canonical repo-relative paths (A-11a)
     discovered = TestDiscovery().discover_test_suites(repo_dir)
-    rel_discovered = [p.relative_to(repo_dir).as_posix() for p in discovered]
-    assert rel_discovered == ["tests/test_app.py"]
+    assert discovered == [Path("tests/test_app.py")]
 
 
 # ---------------------------------------------------------------------------

@@ -139,6 +139,7 @@ def evaluate_precedence_rules(
     positively_associated_symbols: Set[str],
     symbol_to_test_files: Dict[str, Set[Path]],
     deleted_symbols: Sequence[SymbolContract] = (),
+    modified_test_files: Sequence[Path] = (),
 ) -> RoutingDecision:
     """
     Evaluates precedence rules in strict authoritative priority order:
@@ -190,10 +191,19 @@ def evaluate_precedence_rules(
         else:
             deleted_uncovered.append(sym)
 
+    modified_test_set: Set[Path] = set(modified_test_files)
+
     # Decision 1 & Deleted Callable handling when zero surviving affected symbols exist
     if len(affected_symbols) == 0:
         # Case A: Neither surviving nor deleted callable symbols exist
         if len(deleted_symbols) == 0:
+            if modified_test_set:
+                return RoutingDecision(
+                    route=WorkflowRoute.ROUTE_TO_DOCKER_EXECUTION,
+                    rationale=f"Test-only modifications detected: executing {len(modified_test_set)} affected existing test file(s)",
+                    target_symbols=(),
+                    existing_tests_to_run=tuple(sorted(modified_test_set, key=lambda p: p.as_posix())),
+                )
             return RoutingDecision(
                 route=WorkflowRoute.ROUTE_NO_OP,
                 rationale="Python modifications contain no affected callable symbols",
@@ -203,7 +213,7 @@ def evaluate_precedence_rules(
 
         # Case B: Deleted callables possess positive static test associations (regression execution required)
         if len(deleted_covered) > 0:
-            tests_to_run: Set[Path] = set()
+            tests_to_run: Set[Path] = set(modified_test_set)
             for sym in deleted_covered:
                 tests_to_run.update(symbol_to_test_files.get(sym.qualified_name, set()))
 
@@ -215,6 +225,13 @@ def evaluate_precedence_rules(
             )
 
         # Case C: All deleted callables are uncovered by existing tests (dead-code deletion)
+        if modified_test_set:
+            return RoutingDecision(
+                route=WorkflowRoute.ROUTE_TO_DOCKER_EXECUTION,
+                rationale=f"Deleted callables have no associated tests; executing {len(modified_test_set)} modified existing test file(s)",
+                target_symbols=(),
+                existing_tests_to_run=tuple(sorted(modified_test_set, key=lambda p: p.as_posix())),
+            )
         return RoutingDecision(
             route=WorkflowRoute.ROUTE_NO_OP,
             rationale=f"Python modifications contain no surviving affected callable symbols; {len(deleted_uncovered)} deleted symbol(s) have no associated tests (dead-code deletion)",
@@ -224,7 +241,7 @@ def evaluate_precedence_rules(
 
     # Rule P3: All surviving affected symbols covered by existing tests
     if len(surviving_uncovered) == 0:
-        tests_to_run_p3: Set[Path] = set()
+        tests_to_run_p3: Set[Path] = set(modified_test_set)
         for sym in surviving_covered:
             tests_to_run_p3.update(symbol_to_test_files.get(sym.qualified_name, set()))
         for sym in deleted_covered:
@@ -250,7 +267,7 @@ def evaluate_precedence_rules(
     # Deleted symbols are strictly excluded from target_symbols (INV-03 / Constraint 7).
     ordered_target_symbols = order_symbols_structurally(surviving_uncovered)
 
-    regression_tests: Set[Path] = set()
+    regression_tests: Set[Path] = set(modified_test_set)
     for sym in surviving_covered:
         regression_tests.update(symbol_to_test_files.get(sym.qualified_name, set()))
     for sym in deleted_covered:

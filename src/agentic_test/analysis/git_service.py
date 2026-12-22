@@ -291,28 +291,35 @@ class GitService:
 
     def list_existing_test_files(self) -> List[Path]:
         """
-        Discovers existing test files matching pytest conventions (test_*.py or *_test.py).
-        Excludes caches and virtualenvs.
+        Discovers existing test files matching pytest conventions (test_*.py or *_test.py)
+        from the sorted, deduplicated union of tracked files and non-ignored untracked files
+        (A-19b). Tracked files are retained even when matching .gitignore. Applies A-02c
+        exclusions and A-19a confinement; never falls back to raw disk scan on Git failure.
         """
         repo = self._get_repo()
-        test_files: List[Path] = []
-        # Search tracked files first
-        for f in self.list_tracked_files():
-            if f.suffix == ".py" and (f.name.startswith("test_") or f.name.endswith("_test.py")):
-                test_files.append(f)
+        candidates: Set[Path] = set(self.list_tracked_files())
+        try:
+            for item in repo.untracked_files:
+                if item:
+                    candidates.add(Path(item))
+        except GitError as exc:
+            raise RepositoryValidationError(
+                f"Failed to list untracked files in '{self.repo_path}': {exc}"
+            ) from exc
 
-        # Also search untracked files on filesystem
-        for p in self.repo_path.rglob("*.py"):
-            try:
-                rel = p.relative_to(self.repo_path)
-            except ValueError:
+        test_files: List[Path] = []
+        for rel in sorted(candidates, key=lambda p: p.as_posix()):
+            if rel.suffix != ".py":
+                continue
+            if not (rel.name.startswith("test_") or rel.name.endswith("_test.py")):
                 continue
             if is_excluded_path(rel, repo_root=self.repo_path):
                 continue
-            if (rel.name.startswith("test_") or rel.name.endswith("_test.py")) and rel not in test_files:
-                test_files.append(rel)
+            if not is_safe_repo_file(self.repo_path, rel):
+                continue
+            test_files.append(rel)
 
-        return sorted(test_files)
+        return sorted(set(test_files), key=lambda p: p.as_posix())
 
     def compute_source_tree_hash(self) -> str:
         """

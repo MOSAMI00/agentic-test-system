@@ -110,6 +110,7 @@ class ExecutionPlanner:
                 positively_associated_symbols=positively_associated_symbols,
                 symbol_to_test_files=symbol_to_test_files,
                 deleted_symbols=snapshot.deleted_symbols,
+                modified_test_files=snapshot.modified_test_files,
             )
 
         # Calculate cryptographic decision hash

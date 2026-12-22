@@ -7,10 +7,14 @@ Enforces INV-01, INV-02, and conservative static evidence gating.
 import ast
 from enum import Enum
 from pathlib import Path
+import posixpath
 from typing import Dict, List, Optional, Sequence, Set, Tuple, TypedDict
 
+import git
+from git.exc import InvalidGitRepositoryError, NoSuchPathError
 from pydantic import BaseModel, ConfigDict
 
+from agentic_test.analysis.git_service import GitService
 from agentic_test.core.models import SymbolContract, SymbolType
 from agentic_test.core.paths import is_excluded_path, is_safe_repo_file, read_python_source
 
@@ -122,16 +126,28 @@ class TestDiscovery:
 
     def discover_test_suites(self, repo_path: Path) -> List[Path]:
         """
-        Discovers existing test files matching test_*.py or *_test.py in repo_path.
-        Excludes .git, virtual environments, and caches. Preserves Stage 3 interface.
+        Discovers existing test files matching test_*.py or *_test.py and returns
+        canonical repository-relative POSIX-normalized ``Path`` objects (A-11a).
 
-        :param repo_path: Root directory of target repository.
-        :return: Sorted list of discovered test file paths.
+        - For Git repositories, delegates to ``GitService.list_existing_test_files``
+          (preserving A-19b semantics; Git failures are NOT swallowed as non-Git).
+        - For plain non-Git directories, falls back to disk traversal with A-02c
+          exclusions and A-19a ``is_safe_repo_file`` confinement.
         """
-        test_files: List[Path] = []
         if not repo_path.exists() or not repo_path.is_dir():
-            return test_files
+            return []
 
+        is_git_repo = False
+        try:
+            git.Repo(str(repo_path), search_parent_directories=False)
+            is_git_repo = True
+        except (InvalidGitRepositoryError, NoSuchPathError):
+            is_git_repo = False
+
+        if is_git_repo:
+            return GitService(repo_path).list_existing_test_files()
+
+        test_files: Set[Path] = set()
         for file_path in repo_path.rglob("*.py"):
             try:
                 rel_path = file_path.relative_to(repo_path)
@@ -139,11 +155,14 @@ class TestDiscovery:
                 continue
             if is_excluded_path(rel_path, repo_root=repo_path):
                 continue
-            name = file_path.name
-            if name.startswith("test_") or name.endswith("_test.py"):
-                test_files.append(file_path)
+            name = rel_path.name
+            if not (name.startswith("test_") or name.endswith("_test.py")):
+                continue
+            if not is_safe_repo_file(repo_path, rel_path):
+                continue
+            test_files.add(Path(posixpath.normpath(rel_path.as_posix())))
 
-        return sorted(test_files)
+        return sorted(test_files, key=lambda p: p.as_posix())
 
     def extract_tested_symbols(
         self,

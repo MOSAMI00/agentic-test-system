@@ -111,6 +111,10 @@ class RepositorySnapshot(BaseModel):
         default_factory=ProjectLayout,
         description="Static project layout discovered from repository configuration (A-15a).",
     )
+    modified_test_files: Tuple[Path, ...] = Field(
+        default_factory=tuple,
+        description="Eligible current repository-relative test files directly modified or impacted by changed conftest/test helpers (A-16b).",
+    )
 
 
 class WorkflowRoute(str, Enum):

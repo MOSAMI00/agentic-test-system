@@ -8,13 +8,15 @@ Enforces INV-01 and INV-02: Zero target application code execution during analys
 import ast
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Optional, Set
+import posixpath
+from typing import Dict, List, Optional, Set
 
 from agentic_test.analysis.ast_analyzer import PythonASTAnalyzer, normalize_repo_rel_posix
 from agentic_test.analysis.discovery import TestDiscovery
 from agentic_test.analysis.git_service import GitService, ReferenceFileNotFoundError
 from agentic_test.core.models import (
     ChangeType,
+    ProjectLayout,
     RepositorySnapshot,
     RepositoryValidationError,
     SymbolContract,
@@ -88,17 +90,18 @@ class AnalysisService:
         has_diff_syntax_error = False
         failed_current_files: Set[str] = set()
 
-        # Internal analysis union: include tracked Python files and diff-added Python files,
-        # strictly excluding test files from target symbol extraction.
+        # Internal analysis union: include tracked Python files and diff-added/renamed Python files,
+        # strictly excluding test files, conftest.py, test-support modules, and non-app tooling (A-16a).
         existing_test_set = set(existing_test_files)
         diff_added_files = {
             hunk.file_path
             for hunk in diff_hunks
             if hunk.change_type in (ChangeType.ADDED, ChangeType.RENAMED) and hunk.file_path.suffix == ".py"
         }
+        all_py_union = set(tracked_files) | diff_added_files
         analyzable_files = sorted(
-            f for f in (set(tracked_files) | diff_added_files)
-            if not self._is_test_file(f, existing_test_set, repo_path)
+            f for f in all_py_union
+            if not self._is_non_target_file(f, existing_test_set, project_layout, repo_path)
         )
         analyzable_files_norm = {normalize_repo_rel_posix(f, repo_path) for f in analyzable_files}
 
@@ -143,13 +146,18 @@ class AnalysisService:
                 if rel_norm in diff_files_norm:
                     has_diff_syntax_error = True
 
-        # A-18a / A-19a / A-18b: Statically syntax-check existing test files not already parsed
-        # above (conftest.py is currently inside analyzable_files and checked without duplication).
-        # A parse/read/decode/confinement failure in a changed test file invalidates the snapshot;
-        # unchanged test file failures are recorded as non-blocking warnings.
+        # A-18a / A-19a / A-18b / A-16a: Statically syntax-check existing test files, conftest.py,
+        # and Python test-support files not already parsed above.
+        # A parse/read/decode/confinement failure in a changed file invalidates the snapshot;
+        # unchanged file failures are recorded as non-blocking warnings.
+        test_and_support_candidates: Set[Path] = set(existing_test_set)
+        for f in all_py_union:
+            if self._is_test_or_support_file(f, existing_test_set, project_layout, repo_path):
+                test_and_support_candidates.add(f)
+
         test_files_to_check = sorted(
             f
-            for f in existing_test_set
+            for f in test_and_support_candidates
             if f.suffix == ".py" and normalize_repo_rel_posix(f, repo_path) not in analyzable_files_norm
         )
         for rel_path in test_files_to_check:
@@ -193,14 +201,14 @@ class AnalysisService:
             if hunk.change_type == ChangeType.RENAMED:
                 lookup_path = hunk.old_file_path if hunk.old_file_path is not None else hunk.file_path
                 if (
-                    not self._is_test_file(lookup_path, existing_test_set, repo_path)
-                    and not self._is_test_file(hunk.file_path, existing_test_set, repo_path)
+                    not self._is_non_target_file(lookup_path, existing_test_set, project_layout, repo_path)
+                    and not self._is_non_target_file(hunk.file_path, existing_test_set, project_layout, repo_path)
                     and normalize_repo_rel_posix(hunk.file_path, repo_path) not in failed_current_files
                 ):
                     reconciliation_targets.add((lookup_path, hunk.file_path))
             elif (
                 (hunk.old_lines > 0 or hunk.change_type in (ChangeType.MODIFIED, ChangeType.DELETED))
-                and not self._is_test_file(hunk.file_path, existing_test_set, repo_path)
+                and not self._is_non_target_file(hunk.file_path, existing_test_set, project_layout, repo_path)
                 and normalize_repo_rel_posix(hunk.file_path, repo_path) not in failed_current_files
             ):
                 reconciliation_targets.add((hunk.file_path, hunk.file_path))
@@ -275,6 +283,29 @@ class AnalysisService:
                         )
                     )
 
+        # A-16b: Collect eligible current repository-relative test files impacted by the diff.
+        # Includes non-deleted modified/added/renamed tests (current path only) and eligible tests
+        # within the subtree of any changed non-deleted conftest.py or test-support module.
+        existing_test_norm_map: Dict[str, Path] = {
+            normalize_repo_rel_posix(t, repo_path): Path(normalize_repo_rel_posix(t, repo_path))
+            for t in existing_test_files
+        }
+        modified_tests_set: Set[Path] = set()
+        for hunk in diff_hunks:
+            if hunk.change_type == ChangeType.DELETED or hunk.file_path.suffix != ".py":
+                continue
+            h_norm = normalize_repo_rel_posix(hunk.file_path, repo_path)
+            if h_norm in existing_test_norm_map:
+                modified_tests_set.add(existing_test_norm_map[h_norm])
+            elif self._is_test_or_support_file(hunk.file_path, existing_test_set, project_layout, repo_path):
+                parent_dir = posixpath.dirname(h_norm)
+                for t_norm, t_rel in existing_test_norm_map.items():
+                    if not parent_dir or parent_dir == ".":
+                        modified_tests_set.add(t_rel)
+                    elif self._is_under_dir(t_norm, parent_dir):
+                        modified_tests_set.add(t_rel)
+        modified_test_files = tuple(sorted(modified_tests_set, key=lambda p: p.as_posix()))
+
         # Snapshot is invalid if any file touched by the working-tree diff contains syntax errors
         is_valid = not has_diff_syntax_error
 
@@ -294,6 +325,7 @@ class AnalysisService:
             syntax_errors=tuple(syntax_errors),
             all_symbols=tuple(all_symbols),
             project_layout=project_layout,
+            modified_test_files=modified_test_files,
         )
 
     @staticmethod
@@ -308,6 +340,84 @@ class AnalysisService:
         """
         p_norm = normalize_repo_rel_posix(file_path, root_path)
         return any(normalize_repo_rel_posix(df, root_path) == p_norm for df in diff_files)
+
+    _NON_TARGET_TOOLING_FILES = frozenset({"setup.py", "noxfile.py", "fabfile.py"})
+    _NON_TARGET_TOOLING_DIRS = frozenset({"docs", "scripts", "benchmarks", "examples"})
+
+    @staticmethod
+    def _is_under_dir(rel_norm: str, dir_norm: str) -> bool:
+        clean_dir = dir_norm.strip("/")
+        if not clean_dir or clean_dir == ".":
+            return True
+        return rel_norm == clean_dir or rel_norm.startswith(f"{clean_dir}/")
+
+    @classmethod
+    def _is_test_or_support_file(
+        cls,
+        file_path: Path,
+        existing_tests: Set[Path],
+        project_layout: ProjectLayout,
+        root_path: Optional[Path] = None,
+    ) -> bool:
+        """
+        Returns True for test files, ``conftest.py`` at any depth, and Python files under
+        ``tests/``, ``test/``, or configured ``ProjectLayout.test_paths`` (A-16a).
+        """
+        if file_path.suffix != ".py":
+            return False
+        if file_path.name == "conftest.py":
+            return True
+        if cls._is_test_file(file_path, existing_tests, root_path):
+            return True
+        p_norm = normalize_repo_rel_posix(file_path, root_path)
+        parts = [pt for pt in p_norm.split("/") if pt and pt != "."]
+        if parts and parts[0] in ("tests", "test"):
+            return True
+        for tpath in project_layout.test_paths:
+            t_norm = posixpath.normpath(tpath.as_posix())
+            if t_norm and t_norm != "." and cls._is_under_dir(p_norm, t_norm):
+                return True
+        return False
+
+    @classmethod
+    def _is_non_target_tooling_file(
+        cls,
+        file_path: Path,
+        project_layout: ProjectLayout,
+        root_path: Optional[Path] = None,
+    ) -> bool:
+        """
+        Returns True for non-application tooling files/dirs (``setup.py``, ``noxfile.py``,
+        ``fabfile.py``, ``docs/``, ``scripts/``, ``benchmarks/``, ``examples/``) unless covered
+        by an explicitly configured non-dot ``source_root`` (A-16a).
+        """
+        p_norm = normalize_repo_rel_posix(file_path, root_path)
+        for sroot in project_layout.source_roots:
+            if sroot != Path("."):
+                s_norm = posixpath.normpath(sroot.as_posix())
+                if cls._is_under_dir(p_norm, s_norm):
+                    return False
+
+        parts = [pt for pt in p_norm.split("/") if pt and pt != "."]
+        if not parts:
+            return False
+        if len(parts) == 1 and parts[0] in cls._NON_TARGET_TOOLING_FILES:
+            return True
+        if parts[0] in cls._NON_TARGET_TOOLING_DIRS:
+            return True
+        return False
+
+    @classmethod
+    def _is_non_target_file(
+        cls,
+        file_path: Path,
+        existing_tests: Set[Path],
+        project_layout: ProjectLayout,
+        root_path: Optional[Path] = None,
+    ) -> bool:
+        return cls._is_test_or_support_file(
+            file_path, existing_tests, project_layout, root_path
+        ) or cls._is_non_target_tooling_file(file_path, project_layout, root_path)
 
     @staticmethod
     def _is_test_file(
