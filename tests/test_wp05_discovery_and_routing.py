@@ -21,7 +21,9 @@ from agentic_test.analysis.discovery import TestDiscovery
 from agentic_test.analysis.git_service import GitService
 from agentic_test.analysis.service import AnalysisService
 from agentic_test.core.models import (
+    BaselineCoverageMap,
     RepositoryValidationError,
+    SymbolCoverageContexts,
     WorkflowRoute,
 )
 from agentic_test.planning.planner import ExecutionPlanner
@@ -141,7 +143,7 @@ def test_a16a_filters_non_targets_and_honors_explicit_source_root(tmp_path: Path
     assert snap.deleted_symbols == ()
 
     # Bootstrap mode must also exclude non-target symbols
-    plan_boot = ExecutionPlanner(test_discovery=TestDiscovery(repo_root=repo_dir)).plan(
+    plan_boot = ExecutionPlanner().plan(
         snap, bootstrap=True, max_targets=10
     )
     boot_targets = {s.qualified_name for s in plan_boot.target_symbols}
@@ -206,7 +208,7 @@ def test_a16b_test_only_conftest_delete_rename_and_mixed_routing(tmp_path: Path)
         "tests/test_old.py",
     ])
     base_sha = repo.index.commit("Initial").hexsha
-    planner = ExecutionPlanner(test_discovery=TestDiscovery(repo_root=repo_dir))
+    planner = ExecutionPlanner()
 
     # 1. Test-only edit -> ROUTE_TO_DOCKER_EXECUTION with target_symbols == ()
     other_test.write_text("def test_other(): assert 1 == 1\n", encoding="utf-8")
@@ -248,7 +250,18 @@ def test_a16b_test_only_conftest_delete_rename_and_mixed_routing(tmp_path: Path)
     app_py.write_text("def compute(x: int) -> int:\n    return x + 99\n", encoding="utf-8")
     other_test.write_text("def test_other(): assert 2 == 2\n", encoding="utf-8")
     snap_m = AnalysisService().analyze(repo_dir, base_commit=base_sha)
-    plan_m = planner.plan(snap_m)
+    comp_sym = next(s for s in snap_m.affected_symbols if s.qualified_name == "app.compute")
+    assert comp_sym.body_start_line is not None
+    cov_m = BaselineCoverageMap(
+        files=(
+            SymbolCoverageContexts(
+                file_path=Path("src/app.py"),
+                line_contexts=((comp_sym.body_start_line, ("tests/sub/test_sub.py::test_sub|run",)),),
+            ),
+        ),
+        exit_code=0,
+    )
+    plan_m = planner.plan(snap_m, baseline_coverage=cov_m)
     assert plan_m.route == WorkflowRoute.ROUTE_TO_DOCKER_EXECUTION
     assert set(plan_m.existing_tests_to_run) == {
         Path("tests/other/test_other.py"),

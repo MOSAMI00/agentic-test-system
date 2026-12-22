@@ -17,7 +17,9 @@ from agentic_test.analysis.discovery import (
     TestDiscovery,
 )
 from agentic_test.core.models import (
+    BaselineCoverageMap,
     ChangeType,
+    SymbolCoverageContexts,
     DiffHunk,
     ExecutionPlan,
     RepositorySnapshot,
@@ -51,6 +53,46 @@ class MockTestDiscovery(TestDiscovery):
             a for a in self._associations
             if a.test_file_path.name == test_file.name or a.test_file_path == test_file
         )
+
+
+
+
+def _baseline_cov_from_associations(
+    snapshot: RepositorySnapshot,
+    associations: Sequence[StaticAssociation],
+) -> BaselineCoverageMap:
+    """Converts legacy StaticAssociation test fixtures into dynamic |run BaselineCoverageMap (A-11c)."""
+    all_syms = {
+        s.qualified_name: s
+        for s in (*snapshot.all_symbols, *snapshot.affected_symbols, *snapshot.deleted_symbols)
+    }
+    by_file: dict[Path, dict[int, list[str]]] = {}
+    for assoc in associations:
+        if assoc.classification != AssociationClassification.STATICALLY_ASSOCIATED:
+            continue
+        sym = all_syms.get(assoc.target_symbol)
+        if sym is None:
+            continue
+        body_line = sym.body_start_line if sym.body_start_line is not None else sym.line_range[0] + 1
+        rel_test = assoc.test_file_path.as_posix()
+        by_file.setdefault(sym.file_path, {}).setdefault(body_line, []).append(
+            f"{rel_test}::test_{sym.qualified_name.split('.')[-1]}|run"
+        )
+    entries = tuple(
+        SymbolCoverageContexts(
+            file_path=fp,
+            line_contexts=tuple((ln, tuple(sorted(set(ctxs)))) for ln, ctxs in sorted(lmap.items())),
+        )
+        for fp, lmap in sorted(by_file.items(), key=lambda kv: kv[0].as_posix())
+    )
+    return BaselineCoverageMap(files=entries, exit_code=0)
+
+
+def _with_body_lines(syms: Tuple[SymbolContract, ...]) -> Tuple[SymbolContract, ...]:
+    return tuple(
+        s if s.body_start_line is not None else s.model_copy(update={"body_start_line": s.line_range[0] + 1})
+        for s in syms
+    )
 
 
 def _make_diff_hunk(
@@ -190,6 +232,7 @@ def test_rule_p3_all_affected_symbols_covered_selects_docker_execution(tmp_path:
         symbol_type=SymbolType.FUNCTION,
         file_path=Path("src/calc.py"),
         line_range=(1, 5),
+        body_start_line=2,
         signature="def add(a, b)",
         is_affected=True,
     )
@@ -198,6 +241,7 @@ def test_rule_p3_all_affected_symbols_covered_selects_docker_execution(tmp_path:
         symbol_type=SymbolType.FUNCTION,
         file_path=Path("src/calc.py"),
         line_range=(6, 10),
+        body_start_line=7,
         signature="def sub(a, b)",
         is_affected=True,
     )
@@ -219,8 +263,8 @@ def test_rule_p3_all_affected_symbols_covered_selects_docker_execution(tmp_path:
         reason="Direct call",
     )
 
-    mock_discovery = MockTestDiscovery([assoc1, assoc2])
-    planner = ExecutionPlanner(test_discovery=mock_discovery)
+    _cov_assocs = [assoc1, assoc2]
+    planner = ExecutionPlanner()
 
     snapshot = _make_snapshot(
         repo_path=tmp_path,
@@ -228,7 +272,7 @@ def test_rule_p3_all_affected_symbols_covered_selects_docker_execution(tmp_path:
         affected_symbols=(sym1, sym2),
         existing_test_files=(test_file,),
     )
-    plan = planner.plan(snapshot)
+    plan = planner.plan(snapshot, baseline_coverage=_baseline_cov_from_associations(snapshot, _cov_assocs))
 
     assert plan.route == WorkflowRoute.ROUTE_TO_DOCKER_EXECUTION
     assert "All 2 affected symbols possess positive static test associations" in plan.rationale
@@ -247,14 +291,15 @@ def test_rule_p4_all_uncovered_symbols_selects_test_generation(tmp_path: Path) -
         symbol_type=SymbolType.FUNCTION,
         file_path=Path("src/core.py"),
         line_range=(10, 20),
+        body_start_line=11,
         signature="def process()",
         is_affected=True,
     )
     diff = _make_diff_hunk(file_path=Path("src/core.py"), old_start=10, new_start=10)
 
     # Empty mock discovery: no associations exist
-    mock_discovery = MockTestDiscovery([])
-    planner = ExecutionPlanner(test_discovery=mock_discovery)
+    _cov_assocs: list[StaticAssociation] = []
+    planner = ExecutionPlanner()
 
     snapshot = _make_snapshot(
         repo_path=tmp_path,
@@ -262,7 +307,7 @@ def test_rule_p4_all_uncovered_symbols_selects_test_generation(tmp_path: Path) -
         affected_symbols=(sym,),
         existing_test_files=(Path("tests/test_other.py"),),
     )
-    plan = planner.plan(snapshot)
+    plan = planner.plan(snapshot, baseline_coverage=_baseline_cov_from_associations(snapshot, _cov_assocs))
 
     assert plan.route == WorkflowRoute.ROUTE_TO_TEST_GENERATION
     assert "Uncovered affected symbols detected" in plan.rationale
@@ -278,6 +323,7 @@ def test_rule_p4_mixed_covered_and_uncovered_symbols_selects_test_generation(
         symbol_type=SymbolType.FUNCTION,
         file_path=Path("src/calc.py"),
         line_range=(1, 5),
+        body_start_line=2,
         signature="def add(a, b)",
         is_affected=True,
     )
@@ -286,6 +332,7 @@ def test_rule_p4_mixed_covered_and_uncovered_symbols_selects_test_generation(
         symbol_type=SymbolType.FUNCTION,
         file_path=Path("src/calc.py"),
         line_range=(10, 15),
+        body_start_line=11,
         signature="def mul(a, b)",
         is_affected=True,
     )
@@ -300,8 +347,8 @@ def test_rule_p4_mixed_covered_and_uncovered_symbols_selects_test_generation(
         reason="Direct call",
     )
 
-    mock_discovery = MockTestDiscovery([assoc_add])
-    planner = ExecutionPlanner(test_discovery=mock_discovery)
+    _cov_assocs = [assoc_add]
+    planner = ExecutionPlanner()
 
     snapshot = _make_snapshot(
         repo_path=tmp_path,
@@ -309,7 +356,7 @@ def test_rule_p4_mixed_covered_and_uncovered_symbols_selects_test_generation(
         affected_symbols=(sym_covered, sym_uncovered),
         existing_test_files=(test_file_add,),
     )
-    plan = planner.plan(snapshot)
+    plan = planner.plan(snapshot, baseline_coverage=_baseline_cov_from_associations(snapshot, _cov_assocs))
 
     assert plan.route == WorkflowRoute.ROUTE_TO_TEST_GENERATION
     # target_symbols must contain ONLY the uncovered symbol
@@ -329,6 +376,7 @@ def test_safety_unknown_association_treated_as_uncovered(tmp_path: Path) -> None
         symbol_type=SymbolType.FUNCTION,
         file_path=Path("src/db.py"),
         line_range=(1, 10),
+        body_start_line=2,
         signature="def query()",
         is_affected=True,
     )
@@ -343,8 +391,8 @@ def test_safety_unknown_association_treated_as_uncovered(tmp_path: Path) -> None
         reason="Ambiguous fixture parameter",
     )
 
-    mock_discovery = MockTestDiscovery([assoc_unknown])
-    planner = ExecutionPlanner(test_discovery=mock_discovery)
+    _cov_assocs = [assoc_unknown]
+    planner = ExecutionPlanner()
 
     snapshot = _make_snapshot(
         repo_path=tmp_path,
@@ -352,7 +400,7 @@ def test_safety_unknown_association_treated_as_uncovered(tmp_path: Path) -> None
         affected_symbols=(sym,),
         existing_test_files=(test_file,),
     )
-    plan = planner.plan(snapshot)
+    plan = planner.plan(snapshot, baseline_coverage=_baseline_cov_from_associations(snapshot, _cov_assocs))
 
     # UNKNOWN must NOT satisfy Rule P3; must fall through to P4
     assert plan.route == WorkflowRoute.ROUTE_TO_TEST_GENERATION
@@ -366,6 +414,7 @@ def test_safety_unsupported_mock_treated_as_uncovered(tmp_path: Path) -> None:
         symbol_type=SymbolType.FUNCTION,
         file_path=Path("src/net.py"),
         line_range=(1, 10),
+        body_start_line=2,
         signature="def fetch()",
         is_affected=True,
     )
@@ -380,8 +429,8 @@ def test_safety_unsupported_mock_treated_as_uncovered(tmp_path: Path) -> None:
         reason="Mock detected via patch",
     )
 
-    mock_discovery = MockTestDiscovery([assoc_unsupported])
-    planner = ExecutionPlanner(test_discovery=mock_discovery)
+    _cov_assocs = [assoc_unsupported]
+    planner = ExecutionPlanner()
 
     snapshot = _make_snapshot(
         repo_path=tmp_path,
@@ -389,7 +438,7 @@ def test_safety_unsupported_mock_treated_as_uncovered(tmp_path: Path) -> None:
         affected_symbols=(sym,),
         existing_test_files=(test_file,),
     )
-    plan = planner.plan(snapshot)
+    plan = planner.plan(snapshot, baseline_coverage=_baseline_cov_from_associations(snapshot, _cov_assocs))
 
     # UNSUPPORTED must NOT satisfy Rule P3; must fall through to P4
     assert plan.route == WorkflowRoute.ROUTE_TO_TEST_GENERATION
@@ -408,6 +457,7 @@ def test_decision_2_targeted_regression_excludes_unrelated_tests(tmp_path: Path)
         symbol_type=SymbolType.FUNCTION,
         file_path=Path("src/auth.py"),
         line_range=(1, 10),
+        body_start_line=2,
         signature="def login()",
         is_affected=True,
     )
@@ -424,8 +474,8 @@ def test_decision_2_targeted_regression_excludes_unrelated_tests(tmp_path: Path)
         reason="Direct call",
     )
 
-    mock_discovery = MockTestDiscovery([assoc])
-    planner = ExecutionPlanner(test_discovery=mock_discovery)
+    _cov_assocs = [assoc]
+    planner = ExecutionPlanner()
 
     snapshot = _make_snapshot(
         repo_path=tmp_path,
@@ -433,7 +483,7 @@ def test_decision_2_targeted_regression_excludes_unrelated_tests(tmp_path: Path)
         affected_symbols=(sym,),
         existing_test_files=(test_auth, test_unrelated),
     )
-    plan = planner.plan(snapshot)
+    plan = planner.plan(snapshot, baseline_coverage=_baseline_cov_from_associations(snapshot, _cov_assocs))
 
     assert plan.route == WorkflowRoute.ROUTE_TO_DOCKER_EXECUTION
     # Targeted regression: contains ONLY test_auth, NOT test_unrelated
@@ -451,6 +501,7 @@ def test_deterministic_structural_ordering() -> None:
         symbol_type=SymbolType.METHOD,
         file_path=Path("src/srv.py"),
         line_range=(20, 30),
+        body_start_line=21,
         signature="def start(self)",
     )
     sym_class = SymbolContract(
@@ -458,6 +509,7 @@ def test_deterministic_structural_ordering() -> None:
         symbol_type=SymbolType.CLASS,
         file_path=Path("src/srv.py"),
         line_range=(10, 40),
+        body_start_line=11,
         signature="class Service",
     )
     sym_func2 = SymbolContract(
@@ -465,6 +517,7 @@ def test_deterministic_structural_ordering() -> None:
         symbol_type=SymbolType.FUNCTION,
         file_path=Path("src/srv.py"),
         line_range=(50, 60),
+        body_start_line=51,
         signature="def zeta_func()",
     )
     sym_func1 = SymbolContract(
@@ -472,6 +525,7 @@ def test_deterministic_structural_ordering() -> None:
         symbol_type=SymbolType.FUNCTION,
         file_path=Path("src/srv.py"),
         line_range=(5, 9),
+        body_start_line=6,
         signature="def alpha_func()",
     )
 
@@ -499,6 +553,7 @@ def test_decision_hash_determinism_and_posix_normalization() -> None:
         symbol_type=SymbolType.FUNCTION,
         file_path=Path("src/calc.py"),
         line_range=(1, 5),
+        body_start_line=2,
         signature="def add(a, b)",
     )
     h1 = compute_decision_hash(
@@ -528,6 +583,7 @@ def test_decision_hash_variance_on_input_changes() -> None:
         symbol_type=SymbolType.FUNCTION,
         file_path=Path("src/calc.py"),
         line_range=(1, 5),
+        body_start_line=2,
         signature="def add(a, b)",
     )
     h_base = compute_decision_hash(
@@ -624,6 +680,7 @@ def test_zero_target_code_execution_during_planning(tmp_path: Path) -> None:
         line_range=(1, 5),
         signature="def safe_func()",
         is_affected=True,
+        body_start_line=2,
     )
     diff = _make_diff_hunk(
         file_path=Path("safe_mod.py"),
@@ -634,9 +691,7 @@ def test_zero_target_code_execution_during_planning(tmp_path: Path) -> None:
         change_type=ChangeType.MODIFIED,
     )
 
-    # Use real TestDiscovery (pure ast.parse)
-    real_discovery = TestDiscovery()
-    planner = ExecutionPlanner(test_discovery=real_discovery)
+    planner = ExecutionPlanner()
 
     snapshot = _make_snapshot(
         repo_path=tmp_path,
@@ -645,8 +700,18 @@ def test_zero_target_code_execution_during_planning(tmp_path: Path) -> None:
         existing_test_files=(explosive_test,),
     )
 
-    # Pure static planning must NOT execute top-level raise RuntimeError
-    plan = planner.plan(snapshot)
+    baseline_cov = BaselineCoverageMap(
+        files=(
+            SymbolCoverageContexts(
+                file_path=Path("safe_mod.py"),
+                line_contexts=((2, (f"{explosive_test.as_posix()}::test_safe|run",)),),
+            ),
+        ),
+        exit_code=0,
+    )
+
+    # Pure in-memory planning must NOT execute top-level raise RuntimeError
+    plan = planner.plan(snapshot, baseline_coverage=baseline_cov)
     assert plan.route == WorkflowRoute.ROUTE_TO_DOCKER_EXECUTION
     assert plan.existing_tests_to_run == (explosive_test,)
 
@@ -697,6 +762,7 @@ def test_rule_p2_dotfile_modifications_and_symbol_type_module(tmp_path: Path) ->
         symbol_type=SymbolType.MODULE,
         file_path=Path("src/srv.py"),
         line_range=(1, 100),
+        body_start_line=2,
         signature="module srv",
     )
     sym_fn = SymbolContract(
@@ -704,6 +770,7 @@ def test_rule_p2_dotfile_modifications_and_symbol_type_module(tmp_path: Path) ->
         symbol_type=SymbolType.FUNCTION,
         file_path=Path("src/srv.py"),
         line_range=(10, 20),
+        body_start_line=11,
         signature="def func()",
     )
     ordered = order_symbols_structurally([sym_mod, sym_fn])
@@ -727,6 +794,7 @@ def test_planner_routes_covered_deleted_callable_to_docker_execution(tmp_path: P
         symbol_type=SymbolType.FUNCTION,
         file_path=Path("src/calc.py"),
         line_range=(10, 15),
+        body_start_line=11,
         signature="def mul(a, b)",
         is_affected=True,
     )
@@ -741,8 +809,8 @@ def test_planner_routes_covered_deleted_callable_to_docker_execution(tmp_path: P
         reason="Direct call to deleted mul",
     )
 
-    mock_discovery = MockTestDiscovery([assoc_mul])
-    planner = ExecutionPlanner(test_discovery=mock_discovery)
+    _cov_assocs = [assoc_mul]
+    planner = ExecutionPlanner()
 
     snapshot = _make_snapshot(
         repo_path=tmp_path,
@@ -751,7 +819,7 @@ def test_planner_routes_covered_deleted_callable_to_docker_execution(tmp_path: P
         deleted_symbols=(sym_deleted,),
         existing_test_files=(test_file_mul,),
     )
-    plan = planner.plan(snapshot)
+    plan = planner.plan(snapshot, baseline_coverage=_baseline_cov_from_associations(snapshot, _cov_assocs))
 
     assert plan.route == WorkflowRoute.ROUTE_TO_DOCKER_EXECUTION
     assert plan.target_symbols == ()
@@ -770,6 +838,7 @@ def test_planner_mixed_deleted_covered_and_surviving_uncovered_symbols(tmp_path:
         symbol_type=SymbolType.FUNCTION,
         file_path=Path("src/calc.py"),
         line_range=(20, 25),
+        body_start_line=21,
         signature="def power(b, e)",
         is_affected=True,
     )
@@ -778,6 +847,7 @@ def test_planner_mixed_deleted_covered_and_surviving_uncovered_symbols(tmp_path:
         symbol_type=SymbolType.FUNCTION,
         file_path=Path("src/calc.py"),
         line_range=(10, 15),
+        body_start_line=11,
         signature="def mul(a, b)",
         is_affected=True,
     )
@@ -792,8 +862,8 @@ def test_planner_mixed_deleted_covered_and_surviving_uncovered_symbols(tmp_path:
         reason="Direct call to mul",
     )
 
-    mock_discovery = MockTestDiscovery([assoc_mul])
-    planner = ExecutionPlanner(test_discovery=mock_discovery)
+    _cov_assocs = [assoc_mul]
+    planner = ExecutionPlanner()
 
     snapshot = _make_snapshot(
         repo_path=tmp_path,
@@ -802,7 +872,7 @@ def test_planner_mixed_deleted_covered_and_surviving_uncovered_symbols(tmp_path:
         deleted_symbols=(sym_deleted,),
         existing_test_files=(test_file_mul,),
     )
-    plan = planner.plan(snapshot)
+    plan = planner.plan(snapshot, baseline_coverage=_baseline_cov_from_associations(snapshot, _cov_assocs))
 
     assert plan.route == WorkflowRoute.ROUTE_TO_TEST_GENERATION
     assert plan.target_symbols == (sym_uncovered,)
@@ -822,6 +892,7 @@ def test_planner_mixed_deleted_covered_and_surviving_covered_symbols(tmp_path: P
         symbol_type=SymbolType.FUNCTION,
         file_path=Path("src/calc.py"),
         line_range=(1, 5),
+        body_start_line=2,
         signature="def add(a, b)",
         is_affected=True,
     )
@@ -830,6 +901,7 @@ def test_planner_mixed_deleted_covered_and_surviving_covered_symbols(tmp_path: P
         symbol_type=SymbolType.FUNCTION,
         file_path=Path("src/calc.py"),
         line_range=(10, 15),
+        body_start_line=11,
         signature="def mul(a, b)",
         is_affected=True,
     )
@@ -852,8 +924,8 @@ def test_planner_mixed_deleted_covered_and_surviving_covered_symbols(tmp_path: P
         reason="Direct call to mul",
     )
 
-    mock_discovery = MockTestDiscovery([assoc_add, assoc_mul])
-    planner = ExecutionPlanner(test_discovery=mock_discovery)
+    _cov_assocs = [assoc_add, assoc_mul]
+    planner = ExecutionPlanner()
 
     snapshot = _make_snapshot(
         repo_path=tmp_path,
@@ -862,7 +934,7 @@ def test_planner_mixed_deleted_covered_and_surviving_covered_symbols(tmp_path: P
         deleted_symbols=(sym_deleted,),
         existing_test_files=(test_add, test_mul),
     )
-    plan = planner.plan(snapshot)
+    plan = planner.plan(snapshot, baseline_coverage=_baseline_cov_from_associations(snapshot, _cov_assocs))
 
     assert plan.route == WorkflowRoute.ROUTE_TO_DOCKER_EXECUTION
     assert plan.target_symbols == ()
@@ -883,12 +955,13 @@ def test_planner_uncovered_deleted_callable_routes_to_no_op_with_explicit_ration
         symbol_type=SymbolType.FUNCTION,
         file_path=Path("src/calc.py"),
         line_range=(10, 15),
+        body_start_line=11,
         signature="def mul(a, b)",
         is_affected=True,
     )
     diff = _make_diff_hunk(file_path=Path("src/calc.py"), old_lines=5, new_lines=0)
-    mock_discovery = MockTestDiscovery([])
-    planner = ExecutionPlanner(test_discovery=mock_discovery)
+    _cov_assocs: list[StaticAssociation] = []
+    planner = ExecutionPlanner()
 
     snapshot = _make_snapshot(
         repo_path=tmp_path,
@@ -897,7 +970,7 @@ def test_planner_uncovered_deleted_callable_routes_to_no_op_with_explicit_ration
         deleted_symbols=(sym_deleted,),
         existing_test_files=(Path("tests/test_other.py"),),
     )
-    plan = planner.plan(snapshot)
+    plan = planner.plan(snapshot, baseline_coverage=_baseline_cov_from_associations(snapshot, _cov_assocs))
 
     assert plan.route == WorkflowRoute.ROUTE_NO_OP
     assert plan.target_symbols == ()
@@ -916,6 +989,7 @@ def test_deleted_symbols_never_leak_into_target_symbols(tmp_path: Path) -> None:
         symbol_type=SymbolType.FUNCTION,
         file_path=Path("src/calc.py"),
         line_range=(30, 35),
+        body_start_line=31,
         signature="def div(a, b)",
         is_affected=True,
     )
@@ -924,6 +998,7 @@ def test_deleted_symbols_never_leak_into_target_symbols(tmp_path: Path) -> None:
         symbol_type=SymbolType.FUNCTION,
         file_path=Path("src/calc.py"),
         line_range=(5, 10),
+        body_start_line=6,
         signature="def sub(a, b)",
         is_affected=True,
     )
@@ -932,6 +1007,7 @@ def test_deleted_symbols_never_leak_into_target_symbols(tmp_path: Path) -> None:
         symbol_type=SymbolType.FUNCTION,
         file_path=Path("src/calc.py"),
         line_range=(10, 15),
+        body_start_line=11,
         signature="def mul(a, b)",
         is_affected=True,
     )
@@ -946,8 +1022,8 @@ def test_deleted_symbols_never_leak_into_target_symbols(tmp_path: Path) -> None:
         reason="Direct call to sub",
     )
 
-    mock_discovery = MockTestDiscovery([assoc_sub])
-    planner = ExecutionPlanner(test_discovery=mock_discovery)
+    _cov_assocs = [assoc_sub]
+    planner = ExecutionPlanner()
 
     snapshot = _make_snapshot(
         repo_path=tmp_path,
@@ -956,7 +1032,7 @@ def test_deleted_symbols_never_leak_into_target_symbols(tmp_path: Path) -> None:
         deleted_symbols=(del_1, del_2),
         existing_test_files=(test_sub,),
     )
-    plan = planner.plan(snapshot)
+    plan = planner.plan(snapshot, baseline_coverage=_baseline_cov_from_associations(snapshot, _cov_assocs))
 
     assert plan.route == WorkflowRoute.ROUTE_TO_TEST_GENERATION
     assert plan.target_symbols == (sym_surviving_uncovered,)
@@ -971,6 +1047,7 @@ def test_bootstrap_clean_tree_uncovered_symbols_routes_to_generation(tmp_path: P
         symbol_type=SymbolType.FUNCTION,
         file_path=Path("src/calc.py"),
         line_range=(1, 5),
+        body_start_line=2,
         signature="def add(a, b)",
     )
     sym_sub = SymbolContract(
@@ -978,6 +1055,7 @@ def test_bootstrap_clean_tree_uncovered_symbols_routes_to_generation(tmp_path: P
         symbol_type=SymbolType.FUNCTION,
         file_path=Path("src/calc.py"),
         line_range=(6, 10),
+        body_start_line=7,
         signature="def sub(a, b)",
     )
     sym_mul = SymbolContract(
@@ -985,6 +1063,7 @@ def test_bootstrap_clean_tree_uncovered_symbols_routes_to_generation(tmp_path: P
         symbol_type=SymbolType.FUNCTION,
         file_path=Path("src/calc.py"),
         line_range=(11, 15),
+        body_start_line=12,
         signature="def mul(a, b)",
     )
 
@@ -997,8 +1076,8 @@ def test_bootstrap_clean_tree_uncovered_symbols_routes_to_generation(tmp_path: P
         reason="Direct call to add",
     )
 
-    mock_discovery = MockTestDiscovery([assoc_add])
-    planner = ExecutionPlanner(test_discovery=mock_discovery)
+    _cov_assocs = [assoc_add]
+    planner = ExecutionPlanner()
 
     # Clean working tree: zero diff hunks, zero affected_symbols
     snapshot = _make_snapshot(
@@ -1011,12 +1090,12 @@ def test_bootstrap_clean_tree_uncovered_symbols_routes_to_generation(tmp_path: P
     )
 
     # Standard mode routes to NO_OP because diff is empty (Rule P1)
-    standard_plan = planner.plan(snapshot)
+    standard_plan = planner.plan(snapshot, baseline_coverage=_baseline_cov_from_associations(snapshot, _cov_assocs))
     assert standard_plan.route == WorkflowRoute.ROUTE_NO_OP
     assert standard_plan.target_symbols == ()
 
     # Bootstrap mode routes to TEST_GENERATION for the uncovered symbols
-    bootstrap_plan = planner.plan(snapshot, bootstrap=True, max_targets=5)
+    bootstrap_plan = planner.plan(snapshot, bootstrap=True, max_targets=5, baseline_coverage=_baseline_cov_from_associations(snapshot, _cov_assocs))
     assert bootstrap_plan.route == WorkflowRoute.ROUTE_TO_TEST_GENERATION
     assert set(s.qualified_name for s in bootstrap_plan.target_symbols) == {"calc.sub", "calc.mul"}
     assert bootstrap_plan.existing_tests_to_run == (test_file,)
@@ -1036,7 +1115,8 @@ def test_bootstrap_respects_max_targets(tmp_path: Path) -> None:
         for i in range(10)
     )
 
-    planner = ExecutionPlanner(test_discovery=MockTestDiscovery([]))
+    _cov_assocs: list[StaticAssociation] = []
+    planner = ExecutionPlanner()
     snapshot = _make_snapshot(
         repo_path=tmp_path,
         diff_hunks=(),
@@ -1044,7 +1124,7 @@ def test_bootstrap_respects_max_targets(tmp_path: Path) -> None:
         all_symbols=symbols,
     )
 
-    plan = planner.plan(snapshot, bootstrap=True, max_targets=3)
+    plan = planner.plan(snapshot, bootstrap=True, max_targets=3, baseline_coverage=_baseline_cov_from_associations(snapshot, _cov_assocs))
     assert plan.route == WorkflowRoute.ROUTE_TO_TEST_GENERATION
     assert len(plan.target_symbols) == 3
 
@@ -1056,6 +1136,7 @@ def test_bootstrap_all_symbols_covered_routes_to_noop(tmp_path: Path) -> None:
         symbol_type=SymbolType.FUNCTION,
         file_path=Path("src/calc.py"),
         line_range=(1, 5),
+        body_start_line=2,
         signature="def add(a, b)",
     )
     test_file = Path("tests/test_calc.py")
@@ -1067,7 +1148,8 @@ def test_bootstrap_all_symbols_covered_routes_to_noop(tmp_path: Path) -> None:
         reason="Direct call to add",
     )
 
-    planner = ExecutionPlanner(test_discovery=MockTestDiscovery([assoc]))
+    _cov_assocs = [assoc]
+    planner = ExecutionPlanner()
     snapshot = _make_snapshot(
         repo_path=tmp_path,
         diff_hunks=(),
@@ -1076,14 +1158,15 @@ def test_bootstrap_all_symbols_covered_routes_to_noop(tmp_path: Path) -> None:
         existing_test_files=(test_file,),
     )
 
-    plan = planner.plan(snapshot, bootstrap=True)
+    plan = planner.plan(snapshot, bootstrap=True, baseline_coverage=_baseline_cov_from_associations(snapshot, _cov_assocs))
     assert plan.route == WorkflowRoute.ROUTE_NO_OP
     assert "Bootstrap scan complete: all 1 application symbols possess positive test associations" in plan.rationale
 
 
 def test_bootstrap_empty_repository_routes_to_noop(tmp_path: Path) -> None:
     """Verifies bootstrap mode routes to ROUTE_NO_OP when repository has no symbols."""
-    planner = ExecutionPlanner(test_discovery=MockTestDiscovery([]))
+    _cov_assocs: list[StaticAssociation] = []
+    planner = ExecutionPlanner()
     snapshot = _make_snapshot(
         repo_path=tmp_path,
         diff_hunks=(),
@@ -1091,7 +1174,7 @@ def test_bootstrap_empty_repository_routes_to_noop(tmp_path: Path) -> None:
         all_symbols=(),
     )
 
-    plan = planner.plan(snapshot, bootstrap=True)
+    plan = planner.plan(snapshot, bootstrap=True, baseline_coverage=_baseline_cov_from_associations(snapshot, _cov_assocs))
     assert plan.route == WorkflowRoute.ROUTE_NO_OP
     assert "Bootstrap scan found no application symbols" in plan.rationale
 
@@ -1103,12 +1186,14 @@ def test_bootstrap_independent_of_non_code_diff_hunks(tmp_path: Path) -> None:
         symbol_type=SymbolType.FUNCTION,
         file_path=Path("src/calc.py"),
         line_range=(1, 5),
+        body_start_line=2,
         signature="def uncovered_func()",
     )
     # Diff hunk modifying README.md (which would trigger Rule P2 ROUTE_NO_OP in diff mode)
     doc_diff = _make_diff_hunk(file_path=Path("README.md"), old_lines=1, new_lines=1)
 
-    planner = ExecutionPlanner(test_discovery=MockTestDiscovery([]))
+    _cov_assocs: list[StaticAssociation] = []
+    planner = ExecutionPlanner()
     snapshot = _make_snapshot(
         repo_path=tmp_path,
         diff_hunks=(doc_diff,),
@@ -1117,12 +1202,12 @@ def test_bootstrap_independent_of_non_code_diff_hunks(tmp_path: Path) -> None:
     )
 
     # Standard diff mode routes to NO_OP via Rule P2 (non-code only)
-    diff_plan = planner.plan(snapshot, bootstrap=False)
+    diff_plan = planner.plan(snapshot, bootstrap=False, baseline_coverage=_baseline_cov_from_associations(snapshot, _cov_assocs))
     assert diff_plan.route == WorkflowRoute.ROUTE_NO_OP
     assert "Non-code modifications only" in diff_plan.rationale
 
     # Bootstrap mode evaluates all_symbols independently and routes to TEST_GENERATION
-    bootstrap_plan = planner.plan(snapshot, bootstrap=True, max_targets=5)
+    bootstrap_plan = planner.plan(snapshot, bootstrap=True, max_targets=5, baseline_coverage=_baseline_cov_from_associations(snapshot, _cov_assocs))
     assert bootstrap_plan.route == WorkflowRoute.ROUTE_TO_TEST_GENERATION
     assert bootstrap_plan.target_symbols == (sym,)
     assert "Bootstrap mode" in bootstrap_plan.rationale
@@ -1135,6 +1220,7 @@ def test_evaluate_bootstrap_rules_direct() -> None:
         symbol_type=SymbolType.FUNCTION,
         file_path=Path("app.py"),
         line_range=(1, 5),
+        body_start_line=2,
         signature="def covered()",
     )
     sym2 = SymbolContract(
@@ -1142,6 +1228,7 @@ def test_evaluate_bootstrap_rules_direct() -> None:
         symbol_type=SymbolType.FUNCTION,
         file_path=Path("app.py"),
         line_range=(6, 10),
+        body_start_line=7,
         signature="def uncovered()",
     )
 

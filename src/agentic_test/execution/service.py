@@ -16,9 +16,11 @@ from pydantic import BaseModel, ConfigDict
 
 from agentic_test.core.paths import hash_relative_files, is_excluded_path
 from agentic_test.core.models import (
+    BaselineCoverageMap,
     ExecutionEvidence,
     ExecutionPlan,
     ProjectLayout,
+    RepositorySnapshot,
     TestCandidate,
     ValidationStatus,
 )
@@ -343,6 +345,189 @@ class ExecutionService:
             baseline_evidence=None,
             release_baseline=False,
         )
+
+    def capture_baseline_coverage(
+        self,
+        snapshot: RepositorySnapshot,
+        run_id: Optional[str] = None,
+    ) -> Tuple[BaselineCoverageMap, ExecutionEvidence]:
+        """
+        Executes existing repository tests inside the isolated sandbox container with
+        ``--cov-context=test`` and ephemeral ``[json] show_contexts = true`` config (A-11c).
+
+        Preserves INV-01 (``--network none``, ``:ro`` source mount) and INV-02
+        (pre/post cryptographic source-tree hash verification).
+        Returns both the parsed ``BaselineCoverageMap`` and reusable ``ExecutionEvidence``
+        so Step 5 does not run baseline pytest a second time.
+        """
+        effective_run_id = run_id or f"baseline-{snapshot.current_commit[:8]}"
+        if not snapshot.existing_test_files:
+            raise ValueError("RepositorySnapshot.existing_test_files cannot be empty for baseline capture.")
+
+        # 1. Pre-execution source integrity hash (INV-02)
+        try:
+            pre_source_hash = compute_tree_hash(self._source_root)
+        except Exception as err:
+            raise SourceIntegrityError(
+                f"Safety Invariant INV-02 violated: Failed to compute pre-execution source hash "
+                f"for '{self._source_root}': {err}"
+            ) from err
+
+        # Identify untouched broken test files listed in snapshot.syntax_errors (A-18a)
+        ignored_rel_files: List[Path] = []
+        if snapshot.syntax_errors:
+            error_blob = "\n".join(snapshot.syntax_errors)
+            for test_rel in snapshot.existing_test_files:
+                if test_rel.as_posix() in error_blob or str(test_rel) in error_blob:
+                    ignored_rel_files.append(test_rel)
+
+        ignored_container_paths = [
+            f"/workspace/src/{p.as_posix()}" if not p.as_posix().startswith("/") else p.as_posix()
+            for p in ignored_rel_files
+        ]
+        run_tests_paths = [
+            f"/workspace/src/{p.as_posix()}" if not p.as_posix().startswith("/") else p.as_posix()
+            for p in snapshot.existing_test_files
+        ]
+
+        cov_source = (
+            default_container_cov_source(snapshot.project_layout)
+            if snapshot.project_layout.source_roots
+            else self._cov_source
+        )
+
+        scratch_dir: Optional[Path] = None
+        integrity_verified = False
+        try:
+            scratch_base = self._scratch_root
+            if scratch_base is not None:
+                scratch_base.mkdir(parents=True, exist_ok=True)
+            scratch_dir = Path(
+                tempfile.mkdtemp(prefix="agentic_baseline_cov_", dir=str(scratch_base) if scratch_base else None)
+            )
+            coveragerc_path = scratch_dir / ".coveragerc"
+            coveragerc_path.write_text(
+                f"[run]\nbranch = {'true' if self._cov_branch else 'false'}\n"
+                "data_file = /workspace/output/.coverage\n\n"
+                "[json]\nshow_contexts = true\n",
+                encoding="utf-8",
+            )
+
+            cmd = self._runner.construct_command_for_paths(
+                tests_paths=run_tests_paths,
+                cov_source=cov_source,
+                cov_report_path="/workspace/output/coverage.json",
+                cov_branch=self._cov_branch,
+                cov_context="test",
+                cov_config_path="/workspace/output/.coveragerc",
+                ignore_paths=ignored_container_paths,
+            )
+
+            env = self._build_container_env()
+            env["COVERAGE_FILE"] = "/workspace/output/.coverage"
+
+            sandbox_config = SandboxConfig(
+                image_tag=self._image_tag,
+                timeout_sec=self._timeout_sec,
+                memory_limit=self._memory_limit,
+                cpu_quota=self._cpu_quota,
+                pids_limit=self._pids_limit,
+                network_disabled=True,
+                read_only_mounts={self._source_root: "/workspace/src"},
+                read_write_mounts={scratch_dir: "/workspace/output"},
+                environment_vars=env,
+            )
+
+            container_id: Optional[str] = None
+            raw_result: Optional[ExecutionRawResult] = None
+            op_error: Optional[BaseException] = None
+            try:
+                container_id = self._sandbox_manager.create_environment(sandbox_config)
+                raw_result = self._sandbox_manager.execute_command(
+                    container_id=container_id,
+                    command=cmd,
+                    workdir="/workspace",
+                )
+            except Exception as e:
+                op_error = e
+            finally:
+                if container_id is not None:
+                    try:
+                        self._sandbox_manager.cleanup(container_id)
+                    except Exception as e:
+                        if op_error is None:
+                            op_error = e
+
+            if op_error is not None:
+                self._verify_source_integrity(pre_source_hash, chained_cause=op_error)
+                integrity_verified = True
+                raise op_error
+
+            assert raw_result is not None
+            coverage_file = scratch_dir / "coverage.json"
+            if coverage_file.is_file():
+                coverage_metrics = self._coverage_extractor.parse_coverage_json(
+                    coverage_file, strict=False
+                )
+                baseline_map = self._coverage_extractor.parse_baseline_coverage_map(
+                    coverage_file,
+                    exit_code=raw_result.exit_code,
+                    ignored_test_files=ignored_rel_files,
+                )
+            else:
+                coverage_metrics = CoverageMetrics(
+                    line_coverage=None,
+                    branch_coverage=None,
+                    is_valid=False,
+                    error_message=f"Coverage report file '{coverage_file}' not found.",
+                )
+                baseline_map = BaselineCoverageMap(
+                    files=(),
+                    exit_code=raw_result.exit_code,
+                    collection_failed=(raw_result.exit_code == 2),
+                    ignored_test_files=tuple(ignored_rel_files),
+                )
+
+            self._verify_source_integrity(pre_source_hash)
+            integrity_verified = True
+
+            evidence_id = f"ev-{uuid.uuid4().hex[:12]}"
+            line_cov = coverage_metrics.line_coverage if coverage_metrics.is_valid else None
+            branch_cov = (
+                coverage_metrics.branch_coverage
+                if (coverage_metrics.is_valid and self._cov_branch)
+                else None
+            )
+            evidence = ExecutionEvidence(
+                evidence_id=evidence_id,
+                run_id=effective_run_id,
+                candidate_id=None,
+                exit_code=raw_result.exit_code,
+                stdout=raw_result.stdout,
+                stderr=raw_result.stderr,
+                traceback=raw_result.stderr if raw_result.exit_code != 0 else "",
+                duration_sec=raw_result.duration_sec,
+                timed_out=raw_result.timed_out,
+                line_coverage=line_cov,
+                branch_coverage=branch_cov,
+                line_coverage_delta=None,
+                branch_coverage_delta=None,
+            )
+            self.register_evidence_settings(
+                evidence_id=evidence_id,
+                source_root=self._source_root,
+                cov_source=cov_source,
+                cov_branch=self._cov_branch,
+            )
+            return baseline_map, evidence
+        finally:
+            if not integrity_verified:
+                try:
+                    self._verify_source_integrity(pre_source_hash)
+                except Exception:
+                    pass
+            if scratch_dir is not None and not self._keep_artifacts:
+                shutil.rmtree(scratch_dir, ignore_errors=True)
 
     def execute_candidates(
         self,

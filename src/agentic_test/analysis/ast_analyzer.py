@@ -106,6 +106,26 @@ def _node_line_range(
     return (start, end)
 
 
+def _node_body_start_line(
+    node: Union[ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef],
+) -> Optional[int]:
+    """Returns 1-indexed first executable body line after decorators, header, and docstring (A-11c)."""
+    body = node.body
+    if not body:
+        return None
+    start_idx = 0
+    first = body[0]
+    if (
+        isinstance(first, ast.Expr)
+        and isinstance(first.value, ast.Constant)
+        and isinstance(first.value.value, str)
+    ):
+        start_idx = 1
+    if start_idx >= len(body):
+        return None
+    return body[start_idx].lineno
+
+
 def _is_overload_decorator(dec: ast.expr) -> bool:
     """Matches @overload, @typing.overload, and @typing_extensions.overload (A-17a)."""
     if isinstance(dec, ast.Name):
@@ -333,6 +353,11 @@ class PythonASTAnalyzer(CodeAnalyzer):
                     docstring=merged_doc,
                     dependencies=existing.dependencies,
                     is_affected=existing.is_affected or contract.is_affected,
+                    body_start_line=(
+                        contract.body_start_line
+                        if contract.body_start_line is not None
+                        else existing.body_start_line
+                    ),
                 )
             else:
                 emitted_index[qn] = len(out)
@@ -372,6 +397,7 @@ class PythonASTAnalyzer(CodeAnalyzer):
                         signature=sig,
                         docstring=doc,
                         is_affected=False,
+                        body_start_line=_node_body_start_line(node),
                     )
                 )
 
@@ -390,6 +416,7 @@ class PythonASTAnalyzer(CodeAnalyzer):
                         signature=cls_sig,
                         docstring=cls_doc,
                         is_affected=False,
+                        body_start_line=_node_body_start_line(node),
                     )
                 )
 
@@ -633,6 +660,7 @@ class PythonASTAnalyzer(CodeAnalyzer):
                         docstring=symbol.docstring,
                         dependencies=symbol.dependencies,
                         is_affected=True,
+                        body_start_line=symbol.body_start_line,
                     )
                 )
 

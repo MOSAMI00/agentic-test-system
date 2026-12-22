@@ -75,6 +75,9 @@ class PytestRunner:
         cov_source: Union[Path, str],
         cov_report_path: Optional[Union[Path, str]] = None,
         cov_branch: bool = True,
+        cov_context: Optional[str] = None,
+        cov_config_path: Optional[Union[Path, str]] = None,
+        ignore_paths: Sequence[Union[Path, str]] = (),
     ) -> List[str]:
         """
         Constructs deterministic pytest CLI invocation arguments for multiple test paths.
@@ -83,6 +86,9 @@ class PytestRunner:
         :param cov_source: Path to source code root for coverage instrumentation.
         :param cov_report_path: Optional path for JSON coverage report output.
         :param cov_branch: Whether to enable branch coverage measurement (default True).
+        :param cov_context: Optional dynamic coverage context mode (e.g. 'test').
+        :param cov_config_path: Optional ephemeral .coveragerc path outside :ro source mount.
+        :param ignore_paths: Optional test paths to exclude via --ignore (e.g. untouched broken tests).
         :return: Deterministic list of CLI command tokens.
         :raises ValueError: If tests_paths is empty, any path item is empty, contains traversal ('..'),
                             or specifies a Windows drive letter.
@@ -106,10 +112,22 @@ class PytestRunner:
 
         tokens = ["pytest"]
         tokens.extend(normalized_paths)
+        for ign in ignore_paths:
+            clean_ign = self._validate_and_normalize_path(ign, "ignore_paths")
+            tokens.append(f"--ignore={clean_ign}")
         tokens.append(f"--cov={clean_cov}")
 
         if cov_branch:
             tokens.append("--cov-branch")
+
+        if cov_context is not None:
+            tokens.append(f"--cov-context={cov_context}")
+
+        if cov_config_path is not None:
+            clean_cfg = self._validate_and_normalize_path(
+                cov_config_path, "cov_config_path"
+            )
+            tokens.append(f"--cov-config={clean_cfg}")
 
         if cov_report_path is not None:
             clean_report = self._validate_and_normalize_path(

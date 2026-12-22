@@ -7,8 +7,10 @@ Iteration 1.5 Slice C.2.
 import json
 import math
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 from pydantic import BaseModel, ConfigDict, Field
+
+from agentic_test.core.models import BaselineCoverageMap, SymbolCoverageContexts
 
 
 class CoverageExtractionError(Exception):
@@ -308,3 +310,89 @@ class CoverageExtractor:
         if denominator <= 0:
             return 0.0
         return round((numerator / denominator) * 100.0, 2)
+
+    @classmethod
+    def parse_baseline_coverage_map(
+        cls,
+        json_path: Union[Path, str],
+        exit_code: int = 0,
+        ignored_test_files: Sequence[Path] = (),
+        strip_prefix: str = "/workspace/src/",
+    ) -> BaselineCoverageMap:
+        """
+        Parses per-line dynamic coverage contexts from a coverage.json report produced
+        with ``--cov-context=test`` and ``[json] show_contexts = true`` (A-11c).
+        """
+        path = Path(json_path)
+        if not path.is_file():
+            return BaselineCoverageMap(
+                files=(),
+                exit_code=exit_code,
+                collection_failed=(exit_code == 2),
+                ignored_test_files=tuple(ignored_test_files),
+            )
+
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+            data = json.loads(raw_text)
+        except (OSError, json.JSONDecodeError, ValueError):
+            return BaselineCoverageMap(
+                files=(),
+                exit_code=exit_code,
+                collection_failed=(exit_code == 2),
+                ignored_test_files=tuple(ignored_test_files),
+            )
+
+        files_dict = data.get("files", {}) if isinstance(data, dict) else {}
+        if not isinstance(files_dict, dict):
+            files_dict = {}
+
+        def _strip_mount_prefix(raw: str) -> str:
+            norm = raw.replace("\\", "/")
+            if strip_prefix and norm.startswith(strip_prefix):
+                norm = norm[len(strip_prefix):]
+            elif strip_prefix == "/workspace/src/" and norm.startswith("src/"):
+                # coverage.py running with workdir=/workspace emits paths relative to /workspace,
+                # so the /workspace/src mount appears as a single leading 'src/' segment.
+                norm = norm[4:]
+            if norm.startswith("./"):
+                norm = norm[2:]
+            return norm
+
+        parsed_files: List[SymbolCoverageContexts] = []
+        for raw_file_path in sorted(files_dict.keys()):
+            entry = files_dict[raw_file_path]
+            if not isinstance(entry, dict):
+                continue
+            norm_key = _strip_mount_prefix(str(raw_file_path))
+
+            contexts_raw = entry.get("contexts", {})
+            line_pairs: List[Tuple[int, Tuple[str, ...]]] = []
+            if isinstance(contexts_raw, dict):
+                for line_key, ctx_list in contexts_raw.items():
+                    try:
+                        line_no = int(line_key)
+                    except (ValueError, TypeError):
+                        continue
+                    if isinstance(ctx_list, list):
+                        ctxs = tuple(
+                            _strip_mount_prefix(c) if c else ""
+                            for c in ctx_list
+                            if isinstance(c, str)
+                        )
+                        if ctxs:
+                            line_pairs.append((line_no, ctxs))
+            line_pairs.sort(key=lambda pair: pair[0])
+            parsed_files.append(
+                SymbolCoverageContexts(
+                    file_path=Path(norm_key),
+                    line_contexts=tuple(line_pairs),
+                )
+            )
+
+        return BaselineCoverageMap(
+            files=tuple(parsed_files),
+            exit_code=exit_code,
+            collection_failed=(exit_code == 2),
+            ignored_test_files=tuple(ignored_test_files),
+        )

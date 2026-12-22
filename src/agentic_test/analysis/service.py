@@ -286,6 +286,7 @@ class AnalysisService:
                                         docstring=cur_sym.docstring,
                                         dependencies=cur_sym.dependencies,
                                         is_affected=True,
+                                        body_start_line=cur_sym.body_start_line,
                                     )
                                 )
                                 affected_qualnames.add(sym.qualified_name)
@@ -317,6 +318,7 @@ class AnalysisService:
                             docstring=sym.docstring,
                             dependencies=sym.dependencies,
                             is_affected=True,
+                            body_start_line=sym.body_start_line,
                         )
                     )
 

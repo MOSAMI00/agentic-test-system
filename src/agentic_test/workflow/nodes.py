@@ -67,13 +67,27 @@ def plan_execution_node(
     if state.snapshot is None:
         raise ValueError("RepositorySnapshot is required for plan_execution_node")
     if state.bootstrap:
-        plan: ExecutionPlan = planner.plan(
-            state.snapshot,
-            bootstrap=state.bootstrap,
-            max_targets=state.max_targets,
-        )
+        if state.baseline_coverage is not None:
+            plan: ExecutionPlan = planner.plan(
+                state.snapshot,
+                bootstrap=state.bootstrap,
+                max_targets=state.max_targets,
+                baseline_coverage=state.baseline_coverage,
+            )
+        else:
+            plan = planner.plan(
+                state.snapshot,
+                bootstrap=state.bootstrap,
+                max_targets=state.max_targets,
+            )
     else:
-        plan = planner.plan(state.snapshot)
+        if state.baseline_coverage is not None:
+            plan = planner.plan(
+                state.snapshot,
+                baseline_coverage=state.baseline_coverage,
+            )
+        else:
+            plan = planner.plan(state.snapshot)
     return state.model_copy(update={"plan": plan})
 
 

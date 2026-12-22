@@ -10,6 +10,7 @@ from typing import Any, Dict, Optional, Tuple
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from agentic_test.core.models import (
+    BaselineCoverageMap,
     ExecutionEvidence,
     ExecutionPlan,
     FailureDiagnosis,
@@ -41,7 +42,8 @@ class WorkflowState(BaseModel):
     generation_retry_count: int = 0
     max_generation_retries: int = 2
 
-    # --- Populated during Sandbox Execution (UC-05) ---
+    # --- Populated during Pre-Planning Baseline Capture & Sandbox Execution (UC-05, A-11c) ---
+    baseline_coverage: Optional[BaselineCoverageMap] = None
     baseline_evidence: Optional[ExecutionEvidence] = None
     evidences: Tuple[ExecutionEvidence, ...] = Field(default_factory=tuple)
 

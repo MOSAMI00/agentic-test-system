@@ -512,6 +512,7 @@ class StaticDependencyGraph:
                         docstring=sym.docstring,
                         dependencies=deps,
                         is_affected=sym.is_affected,
+                        body_start_line=sym.body_start_line,
                     )
                 )
         return updated
@@ -592,6 +593,7 @@ class StaticDependencyGraph:
                         docstring=sym.docstring,
                         dependencies=self.get_dependencies(sym.qualified_name),
                         is_affected=False,
+                        body_start_line=sym.body_start_line,
                     )
                 )
         return tuple(result)

@@ -453,8 +453,11 @@ def test_a19a_test_discovery_enforces_root_and_parent_symlink_confinement(
     assert discovery.extract_tested_symbols(intra_link) == []
     assert read_paths == []
 
-    # Planner-mediated flow passes snapshot.repo_path and rejects unsafe/missing paths without reading
-    planner = ExecutionPlanner(test_discovery=TestDiscovery())
+    # Pure in-memory ExecutionPlanner no longer reads test files from disk (A-11c / U-01),
+    # while direct TestDiscovery.analyze_associations still enforces repository confinement.
+    assert len(discovery.analyze_associations(Path("tests/test_valid.py"), [sym])) == 1
+    assert len(read_paths) == 1
+    planner = ExecutionPlanner()
     snap_unsafe = RepositorySnapshot(
         repo_path=repo_dir,
         current_commit="1" * 40,
@@ -484,9 +487,4 @@ def test_a19a_test_discovery_enforces_root_and_parent_symlink_confinement(
     )
     plan_unsafe = planner.plan(snap_unsafe)
     assert plan_unsafe.existing_tests_to_run == ()
-    assert read_paths == []
-
-    snap_valid = snap_unsafe.model_copy(update={"existing_test_files": (Path("tests/test_valid.py"),)})
-    plan_valid = planner.plan(snap_valid)
-    assert plan_valid.existing_tests_to_run == (Path("tests/test_valid.py"),)
     assert len(read_paths) == 1

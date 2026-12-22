@@ -23,9 +23,11 @@ from agentic_test.analysis.git_service import GitService, _unquote_git_path
 from agentic_test.analysis.service import AnalysisService
 from agentic_test.cli.app import app
 from agentic_test.core.models import (
+    BaselineCoverageMap,
     ChangeType,
     DiffHunk,
     RepositoryValidationError,
+    SymbolCoverageContexts,
     WorkflowRoute,
 )
 from agentic_test.core.state import WorkflowState
@@ -249,7 +251,18 @@ def test_a02a_pure_rename_and_edited_rename_through_planning(tmp_path: Path) -> 
     }
     assert snap_pure.affected_symbols == ()
 
-    plan_pure = ExecutionPlanner(test_discovery=TestDiscovery(repo_root=repo_dir)).plan(snap_pure)
+    alpha_del = next(s for s in snap_pure.deleted_symbols if s.qualified_name == "pkg.old_mod.alpha")
+    assert alpha_del.body_start_line is not None
+    cov_pure = BaselineCoverageMap(
+        files=(
+            SymbolCoverageContexts(
+                file_path=Path("src/pkg/old_mod.py"),
+                line_contexts=((alpha_del.body_start_line, ("tests/test_old_mod.py::test_alpha|run",)),),
+            ),
+        ),
+        exit_code=0,
+    )
+    plan_pure = ExecutionPlanner().plan(snap_pure, baseline_coverage=cov_pure)
     assert plan_pure.route == WorkflowRoute.ROUTE_TO_DOCKER_EXECUTION
 
     # 2. Recognized rename with edit (<100% similarity)

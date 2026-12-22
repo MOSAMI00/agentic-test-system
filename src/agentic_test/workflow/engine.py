@@ -16,6 +16,7 @@ from agentic_test.diagnosis.service import DiagnosisService
 from agentic_test.execution.service import ExecutionService
 from agentic_test.generation.service import GenerationService
 from agentic_test.planning.planner import ExecutionPlanner
+from agentic_test.planning.rules import are_all_hunks_non_code
 from agentic_test.storage.events import SQLiteEventStore
 from agentic_test.storage.repository import RunRecord, SQLiteRepository
 from agentic_test.validation.pipeline import ValidationPipeline
@@ -106,6 +107,33 @@ class WorkflowEngine:
         elif node_name == "plan_execution_node":
             if self.planner is None:
                 raise RuntimeError("ExecutionPlanner is required to execute plan_execution_node")
+            # D-04 = N1: Pre-planning baseline coverage hook preserving NODE_STEP_INDICES 1..7.
+            # Skip container capture on fast static exits (invalid snapshot, no existing tests,
+            # Rule P1 clean diff, Rule P2 non-code diff).
+            if (
+                self.execution_service is not None
+                and state.snapshot is not None
+                and state.snapshot.is_valid
+                and state.baseline_coverage is None
+                and state.snapshot.existing_test_files
+                and (
+                    state.bootstrap
+                    or (
+                        len(state.snapshot.diff_hunks) > 0
+                        and not are_all_hunks_non_code(state.snapshot.diff_hunks)
+                    )
+                )
+            ):
+                baseline_cov, baseline_ev = self.execution_service.capture_baseline_coverage(
+                    snapshot=state.snapshot,
+                    run_id=state.run_id,
+                )
+                state = state.model_copy(
+                    update={
+                        "baseline_coverage": baseline_cov,
+                        "baseline_evidence": baseline_ev,
+                    }
+                )
             return plan_execution_node(state, self.planner)
 
         elif node_name == "generate_tests_node":

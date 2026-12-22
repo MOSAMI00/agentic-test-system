@@ -20,7 +20,13 @@ from git import Repo
 
 from agentic_test.analysis.git_service import GitService
 from agentic_test.analysis.service import AnalysisService
-from agentic_test.core.models import ChangeType, DiffHunk, WorkflowRoute
+from agentic_test.core.models import (
+    BaselineCoverageMap,
+    ChangeType,
+    DiffHunk,
+    SymbolCoverageContexts,
+    WorkflowRoute,
+)
 from agentic_test.generation.context import ContextAssembler
 from agentic_test.planning.planner import ExecutionPlanner
 from agentic_test.storage.database import init_database
@@ -211,7 +217,18 @@ def test_a12b_private_helper_lifting_triggers_public_caller_regression(tmp_path:
     indirect_names = {s.qualified_name for s in snap.indirect_affected_symbols}
     assert "auth.verify_session" in indirect_names
 
-    plan = ExecutionPlanner().plan(snap)
+    verify_sym = next(s for s in snap.indirect_affected_symbols if s.qualified_name == "auth.verify_session")
+    assert verify_sym.body_start_line is not None
+    baseline_cov = BaselineCoverageMap(
+        files=(
+            SymbolCoverageContexts(
+                file_path=Path("src/auth.py"),
+                line_contexts=((verify_sym.body_start_line, ("tests/test_auth.py::test_verify_session|run",)),),
+            ),
+        ),
+        exit_code=0,
+    )
+    plan = ExecutionPlanner().plan(snap, baseline_coverage=baseline_cov)
     assert Path("tests/test_auth.py") in plan.existing_tests_to_run
     # Indirect caller must not be added to generation target_symbols (INV-03)
     assert "auth.verify_session" not in {s.qualified_name for s in plan.target_symbols}
@@ -247,7 +264,18 @@ def test_a12b_git_mv_triggers_old_module_importer_regression(tmp_path: Path) -> 
     assert snap.is_valid is True
     assert "consumer.run_consumer" in {s.qualified_name for s in snap.indirect_affected_symbols}
 
-    plan = ExecutionPlanner().plan(snap)
+    consumer_sym = next(s for s in snap.indirect_affected_symbols if s.qualified_name == "consumer.run_consumer")
+    assert consumer_sym.body_start_line is not None
+    baseline_cov = BaselineCoverageMap(
+        files=(
+            SymbolCoverageContexts(
+                file_path=Path("src/consumer.py"),
+                line_contexts=((consumer_sym.body_start_line, ("tests/test_consumer.py::test_run_consumer|run",)),),
+            ),
+        ),
+        exit_code=0,
+    )
+    plan = ExecutionPlanner().plan(snap, baseline_coverage=baseline_cov)
     assert plan.route == WorkflowRoute.ROUTE_TO_DOCKER_EXECUTION
     assert Path("tests/test_consumer.py") in plan.existing_tests_to_run
     assert plan.target_symbols == ()

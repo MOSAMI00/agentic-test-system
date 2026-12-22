@@ -64,6 +64,10 @@ class SymbolContract(BaseModel):
     docstring: Optional[str] = None
     dependencies: Tuple[str, ...] = Field(default_factory=tuple)
     is_affected: bool = False
+    body_start_line: Optional[int] = Field(
+        default=None,
+        description="1-indexed first executable body line after decorators, def/class header, and docstring (A-11c).",
+    )
 
 
 class ProjectLayout(BaseModel):
@@ -141,6 +145,30 @@ class RepositorySnapshot(BaseModel):
         default_factory=tuple,
         description="Bounded upstream callers impacted indirectly by affected, deleted, or renamed symbols (A-12b).",
     )
+
+
+class SymbolCoverageContexts(BaseModel):
+    """
+    Per-file dynamic coverage line-context map captured from coverage.json (A-11c).
+    Maps 1-indexed line number to executed pytest dynamic context strings (e.g. 'tests/test_x.py::test_fn|run').
+    """
+    model_config = ConfigDict(frozen=True)
+
+    file_path: Path
+    line_contexts: Tuple[Tuple[int, Tuple[str, ...]], ...] = Field(default_factory=tuple)
+
+
+class BaselineCoverageMap(BaseModel):
+    """
+    Immutable pre-planning dynamic baseline coverage snapshot captured inside the sandbox (A-11c).
+    Measures line/branch execution only — not assertion quality.
+    """
+    model_config = ConfigDict(frozen=True)
+
+    files: Tuple[SymbolCoverageContexts, ...] = Field(default_factory=tuple)
+    exit_code: int = 0
+    collection_failed: bool = False
+    ignored_test_files: Tuple[Path, ...] = Field(default_factory=tuple)
 
 
 class WorkflowRoute(str, Enum):

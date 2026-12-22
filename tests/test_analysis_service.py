@@ -14,10 +14,12 @@ from agentic_test.analysis.discovery import TestDiscovery
 from agentic_test.analysis.git_service import GitService
 from agentic_test.analysis.service import AnalysisService
 from agentic_test.core.models import (
+    BaselineCoverageMap,
     ChangeType,
     ExecutionPlan,
     RepositorySnapshot,
     SymbolContract,
+    SymbolCoverageContexts,
     SymbolType,
     WorkflowRoute,
 )
@@ -227,9 +229,20 @@ def test_end_to_end_analysis_to_execution_plan(sample_git_repo: Path) -> None:
     service = AnalysisService()
     snapshot = service.analyze(sample_git_repo)
 
-    # Plan execution using real TestDiscovery
-    planner = ExecutionPlanner(TestDiscovery())
-    plan = planner.plan(snapshot)
+    # Plan execution using dynamic BaselineCoverageMap (pkg.calc.add covered, pkg.calc.multiply uncovered)
+    add_sym = next(s for s in snapshot.affected_symbols if s.qualified_name == "pkg.calc.add")
+    assert add_sym.body_start_line is not None
+    baseline_cov = BaselineCoverageMap(
+        files=(
+            SymbolCoverageContexts(
+                file_path=Path("src/pkg/calc.py"),
+                line_contexts=((add_sym.body_start_line, ("tests/test_calc.py::test_add|run",)),),
+            ),
+        ),
+        exit_code=0,
+    )
+    planner = ExecutionPlanner()
+    plan = planner.plan(snapshot, baseline_coverage=baseline_cov)
 
     # 1. Route verification: uncovered symbol triggers test generation
     assert plan.route == WorkflowRoute.ROUTE_TO_TEST_GENERATION
@@ -327,8 +340,19 @@ def test_analysis_service_reconciles_covered_deleted_callable_routes_to_docker(s
     assert len(snapshot.deleted_symbols) == 1
     assert snapshot.deleted_symbols[0].qualified_name == "pkg.calc.multiply"
 
+    mul_del = next(s for s in snapshot.deleted_symbols if s.qualified_name == "pkg.calc.multiply")
+    assert mul_del.body_start_line is not None
+    cov_del = BaselineCoverageMap(
+        files=(
+            SymbolCoverageContexts(
+                file_path=Path("src/pkg/calc.py"),
+                line_contexts=((mul_del.body_start_line, ("tests/test_calc.py::test_multiply|run",)),),
+            ),
+        ),
+        exit_code=0,
+    )
     planner = ExecutionPlanner()
-    plan = planner.plan(snapshot)
+    plan = planner.plan(snapshot, baseline_coverage=cov_del)
     assert plan.route == WorkflowRoute.ROUTE_TO_DOCKER_EXECUTION
     assert plan.target_symbols == ()
     assert Path("tests/test_calc.py") in plan.existing_tests_to_run
@@ -360,7 +384,7 @@ def test_analysis_service_mixed_deleted_covered_and_surviving_uncovered(sample_g
     calc_file.write_text(
         "def add(a: int, b: int) -> int:\n"
         "    return a + b\n"
-        "\n"
+        "\n\n\n\n\n"
         "def power(base: int, exp: int) -> int:\n"
         "    return base ** exp\n",
         encoding="utf-8",
@@ -375,8 +399,19 @@ def test_analysis_service_mixed_deleted_covered_and_surviving_uncovered(sample_g
     assert "pkg.calc.power" in affected_names
     assert "pkg.calc.multiply" in deleted_names
 
+    mul_del = next(s for s in snapshot.deleted_symbols if s.qualified_name == "pkg.calc.multiply")
+    assert mul_del.body_start_line is not None
+    cov_mix = BaselineCoverageMap(
+        files=(
+            SymbolCoverageContexts(
+                file_path=Path("src/pkg/calc.py"),
+                line_contexts=((mul_del.body_start_line, ("tests/test_calc.py::test_multiply|run",)),),
+            ),
+        ),
+        exit_code=0,
+    )
     planner = ExecutionPlanner()
-    plan = planner.plan(snapshot)
+    plan = planner.plan(snapshot, baseline_coverage=cov_mix)
 
     # Mixed routing: test generation required for power
     assert plan.route == WorkflowRoute.ROUTE_TO_TEST_GENERATION
