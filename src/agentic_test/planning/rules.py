@@ -315,9 +315,22 @@ def evaluate_bootstrap_rules(
             existing_tests_to_run=(),
         )
 
+    # A-05a: Avoid redundantly targeting enclosing CLASS symbols when child methods exist
+    classes_with_methods: Set[str] = set()
+    for sym in all_symbols:
+        if sym.symbol_type == SymbolType.CLASS:
+            prefix = f"{sym.qualified_name}."
+            if any(
+                other.symbol_type == SymbolType.METHOD and other.qualified_name.startswith(prefix)
+                for other in all_symbols
+            ):
+                classes_with_methods.add(sym.qualified_name)
+
     covered: List[SymbolContract] = []
     uncovered: List[SymbolContract] = []
     for sym in all_symbols:
+        if sym.symbol_type == SymbolType.CLASS and sym.qualified_name in classes_with_methods:
+            continue
         if sym.qualified_name in positively_associated_symbols:
             covered.append(sym)
         else:

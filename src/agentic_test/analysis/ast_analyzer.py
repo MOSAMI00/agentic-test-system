@@ -7,7 +7,7 @@ Enforces INV-01 and INV-02: Zero target application code execution during parsin
 import ast
 from pathlib import Path
 import posixpath
-from typing import List, Optional, Set, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
 from agentic_test.core.models import ChangeType, DiffHunk, SymbolContract, SymbolType
 from agentic_test.core.protocols.analyzer import CodeAnalyzer, SyntaxParsingError
@@ -90,8 +90,94 @@ def _derive_module_name(
     return ".".join(dotted_parts)
 
 
+def _decorator_text(dec: ast.expr) -> str:
+    try:
+        return f"@{ast.unparse(dec)}"
+    except Exception:
+        return "@..."
+
+
+def _node_line_range(
+    node: Union[ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef],
+) -> Tuple[int, int]:
+    """Returns 1-indexed (start, end) including leading decorator lines (A-04)."""
+    start = min((d.lineno for d in node.decorator_list), default=node.lineno)
+    end = getattr(node, "end_lineno", node.lineno)
+    return (start, end)
+
+
+def _is_overload_decorator(dec: ast.expr) -> bool:
+    """Matches @overload, @typing.overload, and @typing_extensions.overload (A-17a)."""
+    if isinstance(dec, ast.Name):
+        return dec.id == "overload"
+    if isinstance(dec, ast.Attribute) and dec.attr == "overload":
+        if isinstance(dec.value, ast.Name):
+            return dec.value.id in ("typing", "typing_extensions")
+    return False
+
+
+def _has_overload_decorator(
+    node: Union[ast.FunctionDef, ast.AsyncFunctionDef],
+) -> bool:
+    return any(_is_overload_decorator(d) for d in node.decorator_list)
+
+
+def _property_accessor_suffix(
+    node: Union[ast.FunctionDef, ast.AsyncFunctionDef],
+) -> Optional[str]:
+    """Returns 'setter' or 'deleter' for @<prop>.setter / @<prop>.deleter (A-17a)."""
+    for dec in node.decorator_list:
+        if isinstance(dec, ast.Attribute) and dec.attr in ("setter", "deleter"):
+            return dec.attr
+    return None
+
+
+def _is_type_checking_guard(test: ast.expr) -> bool:
+    """Matches `if TYPE_CHECKING:` and `if typing.TYPE_CHECKING:` guards (A-17b)."""
+    if isinstance(test, ast.Name):
+        return test.id == "TYPE_CHECKING"
+    if isinstance(test, ast.Attribute):
+        return test.attr == "TYPE_CHECKING"
+    return False
+
+
+def _iter_scoped_statements(stmts: Sequence[ast.stmt]) -> Iterable[ast.stmt]:
+    """
+    Bounded recursive visitor yielding direct FunctionDef/AsyncFunctionDef/ClassDef
+    statements inside module/class scopes, descending through If, Try, TryStar,
+    With/AsyncWith, and Match blocks (A-17b).
+
+    - Skips the body of ``if TYPE_CHECKING:`` while still visiting its ``else:`` branch.
+    - Never descends into function bodies (closures are never extracted as symbols).
+    """
+    try_types: Tuple[type, ...] = (ast.Try,)
+    try_star = getattr(ast, "TryStar", None)
+    if try_star is not None:
+        try_types = (ast.Try, try_star)
+
+    for stmt in stmts:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            yield stmt
+        elif isinstance(stmt, ast.If):
+            if not _is_type_checking_guard(stmt.test):
+                yield from _iter_scoped_statements(stmt.body)
+            yield from _iter_scoped_statements(stmt.orelse)
+        elif isinstance(stmt, try_types):
+            if isinstance(stmt, ast.Try) or (try_star is not None and isinstance(stmt, try_star)):
+                yield from _iter_scoped_statements(stmt.body)
+                for handler in stmt.handlers:
+                    yield from _iter_scoped_statements(handler.body)
+                yield from _iter_scoped_statements(stmt.orelse)
+                yield from _iter_scoped_statements(stmt.finalbody)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            yield from _iter_scoped_statements(stmt.body)
+        elif isinstance(stmt, ast.Match):
+            for case in stmt.cases:
+                yield from _iter_scoped_statements(case.body)
+
+
 def _format_signature(node: ast.AST) -> str:
-    """Reconstructs the function/method signature string from an AST node."""
+    """Reconstructs the function/method signature string from an AST node, including decorators (A-04)."""
     if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         return ""
 
@@ -114,7 +200,40 @@ def _format_signature(node: ast.AST) -> str:
         except Exception:
             return_annot = ""
 
-    return f"{prefix}{name}({args_str}){return_annot}"
+    sig_line = f"{prefix}{name}({args_str}){return_annot}"
+    if node.decorator_list:
+        dec_lines = [_decorator_text(d) for d in node.decorator_list]
+        return "\n".join([*dec_lines, sig_line])
+    return sig_line
+
+
+def _format_class_signature(node: ast.ClassDef) -> str:
+    """
+    Formats a class signature including decorators, base classes, and ``__init__``
+    parameters when present (A-04, A-05a). Plain classes remain ``class <Name>``.
+    """
+    bases_str = ""
+    if node.bases:
+        try:
+            bases_str = f"({', '.join(ast.unparse(b) for b in node.bases)})"
+        except Exception:
+            bases_str = ""
+
+    init_suffix = ""
+    for stmt in _iter_scoped_statements(node.body):
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == "__init__":
+            try:
+                init_args = ast.unparse(stmt.args)
+                init_suffix = f" [__init__({init_args})]"
+            except Exception:
+                init_suffix = ""
+            break
+
+    sig_line = f"class {node.name}{bases_str}{init_suffix}"
+    if node.decorator_list:
+        dec_lines = [_decorator_text(d) for d in node.decorator_list]
+        return "\n".join([*dec_lines, sig_line])
+    return sig_line
 
 
 class PythonASTAnalyzer(CodeAnalyzer):
@@ -162,17 +281,92 @@ class PythonASTAnalyzer(CodeAnalyzer):
             source_roots=source_roots,
         )
         symbols: List[SymbolContract] = []
+        self._collect_scope_symbols(
+            stmts=tree.body,
+            scope_qualname=module_name,
+            file_path=file_path,
+            is_class_scope=False,
+            out=symbols,
+        )
+        return symbols
 
-        for node in tree.body:
+    @classmethod
+    def _collect_scope_symbols(
+        cls,
+        stmts: Sequence[ast.stmt],
+        scope_qualname: str,
+        file_path: Path,
+        is_class_scope: bool,
+        out: List[SymbolContract],
+    ) -> None:
+        """
+        Extracts symbols from a module or class scope with:
+        - A-04 decorator line spans and structural signatures,
+        - A-17a @overload folding and .setter/.deleter disambiguation (zero duplicate qualnames),
+        - A-17b bounded recursive descent into conditional/nested-class blocks, and
+        - A-05a enriched CLASS signatures.
+        """
+        overload_stubs: Dict[str, List[Tuple[Tuple[int, int], str]]] = {}
+        emitted_index: Dict[str, int] = {}
+
+        def _record_contract(contract: SymbolContract) -> None:
+            qn = contract.qualified_name
+            if qn in emitted_index:
+                idx = emitted_index[qn]
+                existing = out[idx]
+                merged_range = (
+                    min(existing.line_range[0], contract.line_range[0]),
+                    max(existing.line_range[1], contract.line_range[1]),
+                )
+                merged_doc = existing.docstring or contract.docstring
+                merged_sig = (
+                    existing.signature
+                    if existing.signature == contract.signature
+                    else f"{existing.signature}\n{contract.signature}"
+                )
+                out[idx] = SymbolContract(
+                    qualified_name=qn,
+                    symbol_type=existing.symbol_type,
+                    file_path=existing.file_path,
+                    line_range=merged_range,
+                    signature=merged_sig,
+                    docstring=merged_doc,
+                    dependencies=existing.dependencies,
+                    is_affected=existing.is_affected or contract.is_affected,
+                )
+            else:
+                emitted_index[qn] = len(out)
+                out.append(contract)
+
+        for node in _iter_scoped_statements(stmts):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                func_qualname = f"{module_name}.{node.name}" if module_name else node.name
-                line_range = (node.lineno, getattr(node, "end_lineno", node.lineno))
+                base_name = f"{scope_qualname}.{node.name}" if scope_qualname else node.name
+                if is_class_scope:
+                    accessor = _property_accessor_suffix(node)
+                    qualname = f"{base_name}.{accessor}" if accessor else base_name
+                    sym_type = SymbolType.METHOD
+                else:
+                    qualname = base_name
+                    sym_type = SymbolType.FUNCTION
+
+                line_range = _node_line_range(node)
                 sig = _format_signature(node)
+
+                if _has_overload_decorator(node):
+                    overload_stubs.setdefault(qualname, []).append((line_range, sig))
+                    continue
+
+                stubs = overload_stubs.pop(qualname, [])
+                if stubs:
+                    stub_starts = [sr[0] for sr, _ in stubs]
+                    line_range = (min(line_range[0], *stub_starts), line_range[1])
+                    sig = "\n".join([*(ss for _, ss in stubs), sig])
+
                 doc = ast.get_docstring(node)
-                symbols.append(
+                _record_contract(
                     SymbolContract(
-                        qualified_name=func_qualname,
-                        symbol_type=SymbolType.FUNCTION,
+                        qualified_name=qualname,
+                        symbol_type=sym_type,
                         file_path=file_path,
                         line_range=line_range,
                         signature=sig,
@@ -182,43 +376,47 @@ class PythonASTAnalyzer(CodeAnalyzer):
                 )
 
             elif isinstance(node, ast.ClassDef):
-                cls_qualname = f"{module_name}.{node.name}" if module_name else node.name
-                cls_line_range = (node.lineno, getattr(node, "end_lineno", node.lineno))
+                cls_qualname = f"{scope_qualname}.{node.name}" if scope_qualname else node.name
+                cls_line_range = _node_line_range(node)
                 cls_doc = ast.get_docstring(node)
+                cls_sig = _format_class_signature(node)
 
-                # Class contract
-                symbols.append(
+                _record_contract(
                     SymbolContract(
                         qualified_name=cls_qualname,
                         symbol_type=SymbolType.CLASS,
                         file_path=file_path,
                         line_range=cls_line_range,
-                        signature=f"class {node.name}",
+                        signature=cls_sig,
                         docstring=cls_doc,
                         is_affected=False,
                     )
                 )
 
-                # Methods inside class
-                for item in node.body:
-                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        method_qualname = f"{cls_qualname}.{item.name}"
-                        method_line_range = (item.lineno, getattr(item, "end_lineno", item.lineno))
-                        method_sig = _format_signature(item)
-                        method_doc = ast.get_docstring(item)
-                        symbols.append(
-                            SymbolContract(
-                                qualified_name=method_qualname,
-                                symbol_type=SymbolType.METHOD,
-                                file_path=file_path,
-                                line_range=method_line_range,
-                                signature=method_sig,
-                                docstring=method_doc,
-                                is_affected=False,
-                            )
-                        )
+                cls._collect_scope_symbols(
+                    stmts=node.body,
+                    scope_qualname=cls_qualname,
+                    file_path=file_path,
+                    is_class_scope=True,
+                    out=out,
+                )
 
-        return symbols
+        # Flush any stub-only @overload definitions (e.g., stub files without concrete def)
+        for qualname, stubs in overload_stubs.items():
+            stub_starts = [sr[0] for sr, _ in stubs]
+            stub_ends = [sr[1] for sr, _ in stubs]
+            merged_sig = "\n".join(ss for _, ss in stubs)
+            _record_contract(
+                SymbolContract(
+                    qualified_name=qualname,
+                    symbol_type=SymbolType.METHOD if is_class_scope else SymbolType.FUNCTION,
+                    file_path=file_path,
+                    line_range=(min(stub_starts), max(stub_ends)),
+                    signature=merged_sig,
+                    docstring=None,
+                    is_affected=False,
+                )
+            )
 
     def extract_dependencies(self, file_path: Path, content: str) -> List[str]:
         """
@@ -349,9 +547,31 @@ class PythonASTAnalyzer(CodeAnalyzer):
         """
         affected_symbols: List[SymbolContract] = []
 
+        # Precompute child method / nested-class spans for each CLASS symbol (A-05a)
+        class_child_spans: Dict[str, List[Tuple[int, int]]] = {}
+        for s in symbols:
+            if s.symbol_type == SymbolType.CLASS:
+                prefix = f"{s.qualified_name}."
+                children = [
+                    other.line_range
+                    for other in symbols
+                    if other.qualified_name.startswith(prefix)
+                    and self._paths_match(other.file_path, s.file_path, self._root_path)
+                    and other.symbol_type in (SymbolType.METHOD, SymbolType.CLASS)
+                ]
+                class_child_spans[s.qualified_name] = children
+
+        def _in_child_span(line: int, child_spans: List[Tuple[int, int]]) -> bool:
+            return any(cs <= line <= ce for cs, ce in child_spans)
+
         for symbol in symbols:
             is_affected = False
             sym_start, sym_end = symbol.line_range
+            child_spans = (
+                class_child_spans.get(symbol.qualified_name, [])
+                if symbol.symbol_type == SymbolType.CLASS
+                else []
+            )
             for hunk in diff_hunks:
                 # Pure rename hunks (no text changes) must not mark unchanged moved symbols affected (A-02a)
                 if hunk.change_type == ChangeType.RENAMED and hunk.new_lines == 0 and not hunk.content:
@@ -365,20 +585,34 @@ class PythonASTAnalyzer(CodeAnalyzer):
 
                 if has_evidence:
                     # 1. Exact added-line intersection
-                    if any(sym_start <= line <= sym_end for line in added_lines):
-                        is_affected = True
+                    for line in added_lines:
+                        if sym_start <= line <= sym_end:
+                            if child_spans and _in_child_span(line, child_spans):
+                                continue
+                            is_affected = True
+                            break
+                    if is_affected:
                         break
 
                     # 2. Deletion insertion-boundary intersection
                     for l_prev, l_next, is_indented in deletion_boundaries:
+                        in_class_boundary = False
                         # Case A: Interior deletion (flanked by lines inside symbol)
                         if sym_start <= l_prev and l_next <= sym_end:
-                            is_affected = True
-                            break
+                            in_class_boundary = True
                         # Case B: Trailing deletion of indented body
-                        if l_prev == sym_end and is_indented:
+                        elif l_prev == sym_end and is_indented:
+                            in_class_boundary = True
+
+                        if in_class_boundary:
+                            if child_spans and any(
+                                cs <= l_prev and l_next <= ce for cs, ce in child_spans
+                            ):
+                                continue
                             is_affected = True
                             break
+                    if is_affected:
+                        break
                 else:
                     # 3. Fallback coarse bounding box for synthetic hunks without content
                     hunk_start = hunk.new_start
