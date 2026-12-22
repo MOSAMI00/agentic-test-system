@@ -325,9 +325,9 @@ def test_compute_diff_staged_changes(temp_git_repo: Path) -> None:
 
 def test_compute_diff_committed_changes_and_implicit_parent(temp_git_repo: Path) -> None:
     """
-    FR-01 & FR-02: Multi-commit repository inspection:
-    - Resolves implicit baseline commit to HEAD~1 (first parent) when explicit_base is None.
-    - Computes diff against committed changes across commits without working tree modifications.
+    A-01a / A-01b: Multi-commit repository inspection:
+    - Defaults implicit baseline commit to HEAD when explicit_base is None (clean -> 0 hunks).
+    - Exposes committed changes deterministically when explicit_base='HEAD~1' is supplied.
     """
     repo = git.Repo(str(temp_git_repo))
     commit1_sha = repo.head.commit.hexsha
@@ -344,21 +344,25 @@ def test_compute_diff_committed_changes_and_implicit_parent(temp_git_repo: Path)
     # 1. Verify HEAD commit is commit2
     assert service.get_head_commit() == commit2_sha
 
-    # 2. Verify implicit base resolution resolves to commit1 (HEAD~1)
+    # 2. Verify implicit base resolution defaults to HEAD (commit2)
     implicit_base = service.get_base_commit()
-    assert implicit_base == commit1_sha
-    assert implicit_base != commit2_sha
+    assert implicit_base == commit2_sha
+    assert implicit_base != commit1_sha
 
-    # 3. Verify compute_diff() with implicit base captures committed changes
-    hunks = service.compute_diff()  # implicit base: commit1_sha
+    # 3. Clean multi-commit repository produces no diff under default HEAD
+    assert service.compute_diff() == []
+
+    # 4. Explicit HEAD~1 captures committed changes from commit2
+    assert service.get_base_commit("HEAD~1") == commit1_sha
+    hunks = service.compute_diff(base_commit="HEAD~1")
     assert len(hunks) >= 1
     feat_hunk = next((h for h in hunks if h.file_path == Path("feature.py")), None)
     assert feat_hunk is not None
     assert feat_hunk.change_type == ChangeType.ADDED
     assert "new_feature" in feat_hunk.content
 
-    # 4. Verify snapshot creation captures the multi-commit metadata
-    snapshot = service.create_snapshot()
+    # 5. Verify snapshot creation captures the explicit multi-commit metadata
+    snapshot = service.create_snapshot(base_commit="HEAD~1")
     assert snapshot.current_commit == commit2_sha
     assert snapshot.base_commit == commit1_sha
     assert any(h.file_path == Path("feature.py") for h in snapshot.diff_hunks)
@@ -423,7 +427,7 @@ def test_compute_diff_git_failure_raises_validation_error(temp_git_repo: Path) -
 
     service = GitService(temp_git_repo)
     head_sha = service.get_head_commit()
-    with patch.object(git.cmd.Git, "_call_process", side_effect=GitCommandError("diff", 1)):
+    with patch.object(git.cmd.Git, "execute", side_effect=GitCommandError("diff", 1)):
         with pytest.raises(RepositoryValidationError, match="Failed to compute diff against baseline"):
             service.compute_diff(base_commit=head_sha)
 

@@ -12,6 +12,7 @@ import uuid
 
 import typer
 
+from agentic_test.analysis.git_service import GitService
 from agentic_test.cli.console import (
     print_error,
     print_recovery_header,
@@ -19,6 +20,7 @@ from agentic_test.cli.console import (
     print_workflow_summary,
 )
 from agentic_test.cli.service_factory import ConfigurationError, create_workflow_engine
+from agentic_test.core.models import RepositoryValidationError
 from agentic_test.core.state import WorkflowState
 from agentic_test.storage.database import init_database
 from agentic_test.storage.events import SQLiteEventStore
@@ -65,6 +67,7 @@ def _execute_new_run(
     model: Optional[str] = None,
     bootstrap: bool = False,
     max_targets: int = 5,
+    base: Optional[str] = None,
 ) -> None:
     """Executes a new end-to-end test generation run."""
     import os
@@ -72,6 +75,15 @@ def _execute_new_run(
         os.environ["AGENTIC_TEST_LLM_MODEL"] = model
 
     resolved_repo = validate_repo_path(repo_path)
+
+    # A-01b: Validate explicit --base reference up front without falling back to HEAD
+    if base is not None:
+        try:
+            GitService(resolved_repo).get_base_commit(base)
+        except RepositoryValidationError as exc:
+            print_error(f"Invalid --base reference '{base}': {exc}")
+            raise typer.Exit(code=2)
+
     run_id = f"run-{uuid.uuid4().hex[:12]}"
 
     print_run_header(run_id=run_id, repo_path=resolved_repo, db_path=db_path)
@@ -99,10 +111,12 @@ def _execute_new_run(
         branch_name="unknown",
         final_status="INITIALIZED",
     )
-    config_payload: Dict[str, Union[bool, int]] = {"offline": offline}
+    config_payload: Dict[str, Union[bool, int, str]] = {"offline": offline}
     if bootstrap:
         config_payload["bootstrap"] = True
         config_payload["max_targets"] = max_targets
+    if base is not None:
+        config_payload["base"] = base
 
     event_store.emit_event(
         run_id=run_id,
@@ -115,6 +129,7 @@ def _execute_new_run(
         repo_path=resolved_repo,
         bootstrap=bootstrap,
         max_targets=max_targets,
+        base_commit=base,
     )
 
     try:
@@ -240,6 +255,11 @@ def run_command(
         "--max-targets",
         help="Maximum number of uncovered symbols to target for generation in bootstrap mode.",
     ),
+    base: Optional[str] = typer.Option(
+        None,
+        "--base",
+        help="Explicit Git baseline reference (defaults to HEAD).",
+    ),
 ) -> None:
     """Executes a new pipeline run or resumes an interrupted run."""
     if resume is not None:
@@ -252,6 +272,7 @@ def run_command(
             model=model,
             bootstrap=bootstrap,
             max_targets=max_targets,
+            base=base,
         )
     else:
         print_error("Missing required parameter: Either --repo <path> or --resume <run_id> must be specified.")

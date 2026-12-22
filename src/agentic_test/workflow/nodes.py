@@ -36,7 +36,10 @@ def ingest_and_analyze_node(
     Populates state.snapshot with an immutable RepositorySnapshot.
     Marks final_status='FAILED' with error_message when the snapshot is invalid (A-07b).
     """
-    snapshot: RepositorySnapshot = analysis_service.analyze(state.repo_path)
+    snapshot: RepositorySnapshot = analysis_service.analyze(
+        state.repo_path,
+        base_commit=state.base_commit,
+    )
     if not snapshot.is_valid:
         details = (
             "; ".join(snapshot.syntax_errors)

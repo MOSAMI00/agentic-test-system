@@ -51,6 +51,7 @@ class WorkflowState(BaseModel):
     # --- Operational Modes & Configuration ---
     bootstrap: bool = False
     max_targets: int = 5
+    base_commit: Optional[str] = None
 
     # --- Terminal Execution Status ---
     final_status: str = "INITIALIZED"

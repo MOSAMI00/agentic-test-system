@@ -21,6 +21,7 @@ class ChangeType(str, Enum):
     ADDED = "ADDED"
     MODIFIED = "MODIFIED"
     DELETED = "DELETED"
+    RENAMED = "RENAMED"
 
 
 class SymbolType(str, Enum):
@@ -45,6 +46,7 @@ class DiffHunk(BaseModel):
     new_lines: int
     change_type: ChangeType
     content: str
+    old_file_path: Optional[Path] = None
 
 
 class SymbolContract(BaseModel):

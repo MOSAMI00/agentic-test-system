@@ -179,7 +179,10 @@ def test_ingest_and_analyze_node() -> None:
 
     assert initial_state.snapshot is None  # Immutability preserved
     assert new_state.snapshot == mock_snapshot
-    mock_service.analyze.assert_called_once_with(initial_state.repo_path)
+    mock_service.analyze.assert_called_once_with(
+        initial_state.repo_path,
+        base_commit=initial_state.base_commit,
+    )
 
 
 def test_plan_execution_node_success() -> None:

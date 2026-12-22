@@ -9,7 +9,7 @@ from pathlib import Path
 import posixpath
 from typing import List, Optional, Set, Tuple
 
-from agentic_test.core.models import DiffHunk, SymbolContract, SymbolType
+from agentic_test.core.models import ChangeType, DiffHunk, SymbolContract, SymbolType
 from agentic_test.core.protocols.analyzer import CodeAnalyzer, SyntaxParsingError
 
 
@@ -309,6 +309,10 @@ class PythonASTAnalyzer(CodeAnalyzer):
             is_affected = False
             sym_start, sym_end = symbol.line_range
             for hunk in diff_hunks:
+                # Pure rename hunks (no text changes) must not mark unchanged moved symbols affected (A-02a)
+                if hunk.change_type == ChangeType.RENAMED and hunk.new_lines == 0 and not hunk.content:
+                    continue
+
                 # Compare exact normalized repository-relative POSIX paths (A-06b)
                 if not self._paths_match(symbol.file_path, hunk.file_path, self._root_path):
                     continue

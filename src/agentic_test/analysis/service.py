@@ -94,7 +94,7 @@ class AnalysisService:
         diff_added_files = {
             hunk.file_path
             for hunk in diff_hunks
-            if hunk.change_type == ChangeType.ADDED and hunk.file_path.suffix == ".py"
+            if hunk.change_type in (ChangeType.ADDED, ChangeType.RENAMED) and hunk.file_path.suffix == ".py"
         }
         analyzable_files = sorted(
             f for f in (set(tracked_files) | diff_added_files)
@@ -176,51 +176,64 @@ class AnalysisService:
         # Intersect parsed symbols with diff hunks
         affected_symbols = analyzer.resolve_affected_symbols(all_symbols, diff_hunks)
 
-        # Baseline AST reconciliation for deleted callable symbols (Decision B / A-07a)
-        # Apply the exact same test file exclusion policy so modified/deleted tests
+        # Baseline AST reconciliation for deleted and renamed callable symbols (Decision B / A-07a / A-02a)
+        # Apply the exact same test file exclusion policy so modified/deleted/renamed tests
         # are not treated as deleted target application symbols.
         # Exclude files whose current version failed to read or parse (A-07a).
         deleted_symbols: List[SymbolContract] = []
-        files_with_deletions = {
-            hunk.file_path
-            for hunk in diff_hunks
-            if (hunk.old_lines > 0 or hunk.change_type in (ChangeType.MODIFIED, ChangeType.DELETED))
-            and not self._is_test_file(hunk.file_path, existing_test_set, repo_path)
-            and normalize_repo_rel_posix(hunk.file_path, repo_path) not in failed_current_files
-        }
+        # Map (baseline_lookup_path, target_file_path) for reconciliation.
+        # For RENAMED hunks, baseline_lookup_path is hunk.old_file_path (historical Git path).
+        reconciliation_targets: Set[tuple[Path, Path]] = set()
+        for hunk in diff_hunks:
+            if hunk.change_type == ChangeType.RENAMED:
+                lookup_path = hunk.old_file_path if hunk.old_file_path is not None else hunk.file_path
+                if (
+                    not self._is_test_file(lookup_path, existing_test_set, repo_path)
+                    and not self._is_test_file(hunk.file_path, existing_test_set, repo_path)
+                    and normalize_repo_rel_posix(hunk.file_path, repo_path) not in failed_current_files
+                ):
+                    reconciliation_targets.add((lookup_path, hunk.file_path))
+            elif (
+                (hunk.old_lines > 0 or hunk.change_type in (ChangeType.MODIFIED, ChangeType.DELETED))
+                and not self._is_test_file(hunk.file_path, existing_test_set, repo_path)
+                and normalize_repo_rel_posix(hunk.file_path, repo_path) not in failed_current_files
+            ):
+                reconciliation_targets.add((hunk.file_path, hunk.file_path))
+
         surviving_qualnames = {s.qualified_name for s in all_symbols}
 
-        for rel_path in sorted(files_with_deletions):
-            if rel_path.suffix != ".py" or self._is_test_file(rel_path, existing_test_set, repo_path):
+        for lookup_path, target_path in sorted(
+            reconciliation_targets, key=lambda pair: (pair[0].as_posix(), pair[1].as_posix())
+        ):
+            if lookup_path.suffix != ".py":
                 continue
 
-            rel_norm = normalize_repo_rel_posix(rel_path, repo_path)
+            target_norm = normalize_repo_rel_posix(target_path, repo_path)
             try:
-                base_content = git_svc.get_file_content_at_commit(resolved_base, rel_path)
+                base_content = git_svc.get_file_content_at_commit(resolved_base, lookup_path)
             except ReferenceFileNotFoundError:
                 # A-18b: Confirmed absence at the reference commit means there are no
                 # baseline symbols to reconcile as deleted; not a read/decode failure.
                 continue
             except (RepositoryValidationError, OSError, UnicodeDecodeError, LookupError, SyntaxError) as err:
-                # A-07a / A-07b: When deletion reconciliation is required for an in-scope file
-                # and its reference version cannot be read, record the cause, infer no deletion
-                # for that file, and invalidate the snapshot. A known surviving affected symbol
-                # in the same file does not remove the deletion-reconciliation requirement.
-                syntax_errors.append(f"[base:{resolved_base[:8]}] {rel_path}: {err}")
+                # A-07a / A-07b / A-02a: When deletion reconciliation is required for an in-scope
+                # file (or old side of a rename) and its reference version cannot be read/decoded,
+                # record the cause, infer no deletion, and invalidate the snapshot.
+                syntax_errors.append(f"[base:{resolved_base[:8]}] {lookup_path}: {err}")
                 has_diff_syntax_error = True
                 continue
 
             try:
-                base_symbols = analyzer.parse_symbols(rel_path, base_content)
+                base_symbols = analyzer.parse_symbols(lookup_path, base_content)
             except SyntaxParsingError as err:
                 # A-07a / A-07b: Same explicit rule for reference-version parse failures.
-                syntax_errors.append(f"[base:{resolved_base[:8]}] {rel_path}: {err}")
+                syntax_errors.append(f"[base:{resolved_base[:8]}] {lookup_path}: {err}")
                 has_diff_syntax_error = True
                 continue
 
             # Identify symbols present in baseline AST that are absent from surviving AST
             file_hunks = [
-                h for h in diff_hunks if normalize_repo_rel_posix(h.file_path, repo_path) == rel_norm
+                h for h in diff_hunks if normalize_repo_rel_posix(h.file_path, repo_path) == target_norm
             ]
             for sym in base_symbols:
                 if sym.qualified_name in surviving_qualnames:
@@ -229,7 +242,7 @@ class AnalysisService:
                 sym_start, sym_end = sym.line_range
                 is_deleted = False
                 for hunk in file_hunks:
-                    if hunk.change_type == ChangeType.DELETED:
+                    if hunk.change_type in (ChangeType.DELETED, ChangeType.RENAMED):
                         is_deleted = True
                         break
                     hunk_old_start = hunk.old_start

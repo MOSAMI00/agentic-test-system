@@ -35,6 +35,68 @@ HUNK_HEADER_REGEX = re.compile(
 )
 
 
+def _unquote_git_path(raw: str) -> str:
+    """
+    Decodes Git C-style quoted paths (e.g. ``"src/\\330\\255\\330\\263/calc.py"``).
+    Unquoted inputs are returned unchanged (A-19c).
+    """
+    if len(raw) < 2 or raw[0] != '"' or raw[-1] != '"':
+        return raw
+
+    inner = raw[1:-1]
+    buf = bytearray()
+    i = 0
+    n = len(inner)
+    simple_escapes = {
+        "\\": 0x5C,
+        '"': 0x22,
+        "a": 0x07,
+        "b": 0x08,
+        "f": 0x0C,
+        "n": 0x0A,
+        "r": 0x0D,
+        "t": 0x09,
+        "v": 0x0B,
+    }
+    while i < n:
+        ch = inner[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = inner[i + 1]
+            if nxt in simple_escapes:
+                buf.append(simple_escapes[nxt])
+                i += 2
+                continue
+            if i + 3 < n and all(c in "01234567" for c in inner[i + 1 : i + 4]):
+                buf.append(int(inner[i + 1 : i + 4], 8))
+                i += 4
+                continue
+        buf.extend(ch.encode("utf-8"))
+        i += 1
+    return buf.decode("utf-8", errors="surrogateescape")
+
+
+def _strip_diff_prefix(path_str: str, prefix: str) -> str:
+    """
+    Unquotes a Git header path (``---`` / ``+++``) and strips its leading
+    ``a/`` or ``b/`` prefix without splitting on spaces or `` b/``.
+    Preserves ``/dev/null`` unchanged.
+    """
+    cleaned = _unquote_git_path(path_str.rstrip("\t"))
+    if cleaned == "/dev/null":
+        return cleaned
+    if cleaned.startswith(prefix):
+        return cleaned[len(prefix) :]
+    return cleaned
+
+
+def _is_safe_historical_rel_path(rel_path: Path) -> bool:
+    """
+    Validates historical repository-relative Git paths (old side of a rename or deletion)
+    without requiring the file to exist in the current working tree (A-19c).
+    """
+    return bool(rel_path.parts) and not rel_path.is_absolute() and ".." not in rel_path.parts
+
+
 class ReferenceFileNotFoundError(RepositoryValidationError):
     """Raised when a file is confirmed absent at the requested Git reference commit."""
     pass
@@ -131,8 +193,7 @@ class GitService:
     def get_base_commit(self, explicit_base: Optional[str] = None) -> str:
         """
         Resolves the baseline comparison commit SHA.
-        If not explicitly specified, defaults to the first parent of HEAD (HEAD~1),
-        or HEAD itself if HEAD has no parents (initial commit).
+        If not explicitly specified, defaults to HEAD (A-01a).
         """
         repo = self._get_repo()
         if explicit_base:
@@ -144,16 +205,13 @@ class GitService:
                     f"Specified base commit '{explicit_base}' not found: {exc}"
                 ) from exc
 
-        # Automatic base resolution
-        head = repo.head.commit
-        if head.parents:
-            try:
-                parent_sha = head.parents[0].hexsha
-                repo.commit(parent_sha)
-                return parent_sha
-            except (GitError, BadName, BadObject, ValueError):
-                return head.hexsha
-        return head.hexsha
+        # Default baseline is HEAD (A-01a)
+        try:
+            return repo.head.commit.hexsha
+        except (GitError, ValueError, AttributeError) as exc:
+            raise RepositoryValidationError(
+                f"Repository at '{self.repo_path}' has no HEAD commit: {exc}"
+            ) from exc
 
     def get_file_content_at_commit(self, commit_sha: str, rel_path: Path) -> str:
         """
@@ -163,6 +221,11 @@ class GitService:
         Distinguishes confirmed absence at ``commit_sha`` (``ReferenceFileNotFoundError``)
         from Git, read, or decoding failures (``RepositoryValidationError``).
         """
+        if not _is_safe_historical_rel_path(rel_path):
+            raise RepositoryValidationError(
+                f"Failed to retrieve file '{rel_path}' at commit '{commit_sha}': invalid repository-relative path."
+            )
+
         repo = self._get_repo()
         posix_path = rel_path.as_posix()
         try:
@@ -204,16 +267,20 @@ class GitService:
 
     def list_tracked_files(self) -> List[Path]:
         """
-        Lists all files currently tracked by Git in the repository, excluding virtualenvs, caches, etc.
+        Lists all files currently tracked by Git in the repository using NUL-delimited output
+        (``git ls-files -z``), preserving non-ASCII and space-containing paths (A-19c).
         Raises RepositoryValidationError if reading tracked files from Git fails.
         """
         repo = self._get_repo()
         tracked: List[Path] = []
         try:
-            for item in repo.git.ls_files().splitlines():
-                if not item.strip():
+            raw_output: str = repo.git.ls_files("-z")
+            for item in raw_output.split("\0"):
+                if not item:
                     continue
-                file_rel = Path(item.strip())
+                file_rel = Path(item)
+                if not _is_safe_historical_rel_path(file_rel):
+                    continue
                 if not is_excluded_path(file_rel, repo_root=self.repo_path):
                     tracked.append(file_rel)
         except GitError as exc:
@@ -279,10 +346,14 @@ class GitService:
 
         diff_hunks: List[DiffHunk] = []
 
-        # 1. Extract diff against resolved base including working tree changes
-        # Use repo.git.diff(resolved_base, unified=3)
+        # 1. Extract diff against resolved base including working tree changes.
+        # Command-local core.quotepath=false and explicit -M rename detection (A-19c, A-02a).
         try:
-            diff_text = repo.git.diff(resolved_base, unified=3)
+            diff_text: str = str(
+                repo.git.execute(
+                    ["git", "-c", "core.quotepath=false", "diff", "-M", "--unified=3", resolved_base]
+                )
+            )
         except GitError as exc:
             raise RepositoryValidationError(
                 f"Failed to compute diff against baseline commit '{resolved_base}': {exc}"
@@ -326,20 +397,35 @@ class GitService:
                 else:
                     content = full_path.read_text(encoding="utf-8", errors="replace")
                 lines = content.splitlines(keepends=True)
-                line_count = len(lines) if lines else 1
-                hunk_header = f"@@ -0,0 +1,{line_count} @@"
-                hunk_content = hunk_header + "\n" + "".join(f"+{l}" if not l.startswith("+") else l for l in lines)
-                diff_hunks.append(
-                    DiffHunk(
-                        file_path=rel_path,
-                        old_start=0,
-                        old_lines=0,
-                        new_start=1,
-                        new_lines=line_count,
-                        change_type=ChangeType.ADDED,
-                        content=hunk_content,
+                if not lines:
+                    # A-02b: Zero-byte untracked file emits @@ -0,0 +0,0 @@ with no fabricated line
+                    diff_hunks.append(
+                        DiffHunk(
+                            file_path=rel_path,
+                            old_start=0,
+                            old_lines=0,
+                            new_start=0,
+                            new_lines=0,
+                            change_type=ChangeType.ADDED,
+                            content="@@ -0,0 +0,0 @@",
+                        )
                     )
-                )
+                else:
+                    line_count = len(lines)
+                    hunk_header = f"@@ -0,0 +1,{line_count} @@"
+                    # A-02b: Unconditionally prefix every source line with '+'
+                    hunk_content = hunk_header + "\n" + "".join(f"+{l}" for l in lines)
+                    diff_hunks.append(
+                        DiffHunk(
+                            file_path=rel_path,
+                            old_start=0,
+                            old_lines=0,
+                            new_start=1,
+                            new_lines=line_count,
+                            change_type=ChangeType.ADDED,
+                            content=hunk_content,
+                        )
+                    )
             except OSError:
                 continue
 
@@ -348,46 +434,100 @@ class GitService:
     def _parse_unified_diff(self, diff_text: str) -> List[DiffHunk]:
         """
         Parses raw git unified diff output into structured DiffHunk value objects.
+        Uses ``rename from``/``rename to`` and ``---``/``+++`` headers with C-style
+        unquoting instead of splitting on spaces or ambiguous `` b/`` substrings (A-19c, A-02a).
         """
         hunks: List[DiffHunk] = []
         if not diff_text or not diff_text.strip():
             return hunks
 
-        # Split diff by file chunks: 'diff --git a/'
+        # Split diff by file chunks: 'diff --git '
         file_chunks = re.split(r"(?=^diff --git )", diff_text, flags=re.MULTILINE)
 
         for chunk in file_chunks:
             chunk = chunk.strip()
-            if not chunk or not chunk.startswith("diff --git"):
+            if not chunk or not chunk.startswith("diff --git "):
                 continue
 
-            # Parse file headers
-            file_match = re.search(r"^diff --git a/(.*?) b/(.*?)$", chunk, re.MULTILINE)
-            if not file_match:
+            # Parse header lines before the first @@ hunk header
+            first_hunk = HUNK_HEADER_REGEX.search(chunk)
+            header_section = chunk[: first_hunk.start()] if first_hunk else chunk
+
+            rename_from: Optional[str] = None
+            rename_to: Optional[str] = None
+            minus_path: Optional[str] = None
+            plus_path: Optional[str] = None
+            is_new_file = False
+            is_deleted_file = False
+            is_binary = False
+
+            for hline in header_section.splitlines():
+                if hline.startswith("rename from "):
+                    rename_from = _unquote_git_path(hline[len("rename from ") :])
+                elif hline.startswith("rename to "):
+                    rename_to = _unquote_git_path(hline[len("rename to ") :])
+                elif hline.startswith("--- "):
+                    minus_path = _strip_diff_prefix(hline[4:], "a/")
+                elif hline.startswith("+++ "):
+                    plus_path = _strip_diff_prefix(hline[4:], "b/")
+                elif hline.startswith("new file mode "):
+                    is_new_file = True
+                elif hline.startswith("deleted file mode "):
+                    is_deleted_file = True
+                elif hline.startswith("Binary files ") or hline == "GIT binary patch":
+                    is_binary = True
+
+            if is_binary:
                 continue
 
-            old_path_str = file_match.group(1)
-            new_path_str = file_match.group(2)
-            rel_path = Path(new_path_str if new_path_str != "/dev/null" else old_path_str)
+            old_file_path: Optional[Path] = None
+            if rename_from is not None and rename_to is not None:
+                old_file_path = Path(rename_from)
+                rel_path = Path(rename_to)
+                if not _is_safe_historical_rel_path(old_file_path) or not _is_safe_historical_rel_path(rel_path):
+                    continue
+                change_type = ChangeType.RENAMED
+            else:
+                old_path_str = minus_path
+                new_path_str = plus_path
+                if old_path_str is None and new_path_str is None:
+                    continue
+                chosen = new_path_str if (new_path_str is not None and new_path_str != "/dev/null") else old_path_str
+                if not chosen or chosen == "/dev/null":
+                    continue
+                rel_path = Path(chosen)
+                if not _is_safe_historical_rel_path(rel_path):
+                    continue
+
+                if is_new_file or old_path_str == "/dev/null":
+                    change_type = ChangeType.ADDED
+                elif is_deleted_file or new_path_str == "/dev/null":
+                    change_type = ChangeType.DELETED
+                else:
+                    change_type = ChangeType.MODIFIED
 
             # Check exclusion filtering
             if is_excluded_path(rel_path, repo_root=self.repo_path):
                 continue
 
-            # Skip binary diff chunks reported by Git
-            if "Binary files " in chunk or "GIT binary patch" in chunk:
-                continue
-
-            # Determine change type
-            if "new file mode" in chunk or old_path_str == "/dev/null" or "--- /dev/null" in chunk:
-                change_type = ChangeType.ADDED
-            elif "deleted file mode" in chunk or new_path_str == "/dev/null" or "+++ /dev/null" in chunk:
-                change_type = ChangeType.DELETED
-            else:
-                change_type = ChangeType.MODIFIED
-
             # Split into individual hunks starting with @@
             hunk_matches = list(HUNK_HEADER_REGEX.finditer(chunk))
+            if change_type == ChangeType.RENAMED and not hunk_matches:
+                # Pure rename (100% similarity, no text hunks) (A-02a)
+                hunks.append(
+                    DiffHunk(
+                        file_path=rel_path,
+                        old_file_path=old_file_path,
+                        old_start=0,
+                        old_lines=0,
+                        new_start=0,
+                        new_lines=0,
+                        change_type=ChangeType.RENAMED,
+                        content="",
+                    )
+                )
+                continue
+
             for i, match in enumerate(hunk_matches):
                 old_start = int(match.group(1))
                 old_lines = int(match.group(2)) if match.group(2) is not None else 1
@@ -402,6 +542,7 @@ class GitService:
                 hunks.append(
                     DiffHunk(
                         file_path=rel_path,
+                        old_file_path=old_file_path,
                         old_start=old_start,
                         old_lines=old_lines,
                         new_start=new_start,
