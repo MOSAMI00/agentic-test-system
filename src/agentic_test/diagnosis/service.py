@@ -6,10 +6,11 @@ Stage 2 Section 4.3.1.6 [FR-18, FR-19, FR-20], Stage 3 Section 4.4.4.6.
 """
 
 from pathlib import Path
-from typing import Optional, Union
+from typing import Optional, Sequence, Union
 import uuid
 
 from agentic_test.core.models import (
+    ContractChange,
     ExecutionEvidence,
     FailureCategory,
     FailureDiagnosis,
@@ -64,6 +65,7 @@ class DiagnosisService:
         target_symbol: Optional[Union[str, SymbolContract]] = None,
         target_source: Optional[str] = None,
         diff_content: Optional[str] = None,
+        contract_changes: Sequence[ContractChange] = (),
     ) -> FailureDiagnosis:
         """
         Diagnoses execution failure using the two-tier cascade.
@@ -125,6 +127,7 @@ class DiagnosisService:
             candidate_code=candidate_code,
             target_symbol=resolved_symbol_contract,
             diff_content=diff_content,
+            contract_changes=contract_changes,
         )
 
         is_bug = cognitive_result.category == FailureCategory.APPLICATION_BUG

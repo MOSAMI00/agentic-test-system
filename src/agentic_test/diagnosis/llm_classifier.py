@@ -5,11 +5,12 @@ using structured LLM synthesis via the LLMService protocol.
 Stage 2 Section 4.3.1.6 [FR-19], Stage 3 Section 4.4.4.6.
 """
 
-from typing import Optional
+from typing import Optional, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from agentic_test.core.models import (
+    ContractChange,
     DiffHunk,
     ExecutionEvidence,
     FailureCategory,
@@ -52,6 +53,7 @@ class CognitiveLLMClassifier:
         candidate_code: Optional[str] = None,
         target_symbol: Optional[SymbolContract] = None,
         diff_content: Optional[str] = None,
+        contract_changes: Sequence[ContractChange] = (),
     ) -> str:
         """Constructs a deterministic prompt from structured fields without file I/O."""
         sections = [
@@ -83,6 +85,32 @@ class CognitiveLLMClassifier:
         if diff_content:
             sections.append(f"=== RECENT CODE MODIFICATIONS (DIFF) ===\n{diff_content}")
 
+        if contract_changes:
+            lines = [
+                "=== CONTRACT CHANGE EVIDENCE (ADVISORY) ===",
+                "Note: Contract drift is advisory evidence only. It may reflect either an "
+                "intentional API evolution or an accidental regression (APPLICATION_BUG). "
+                "Do NOT treat contract drift as automatic proof of TEST_OUTDATED or developer intent.",
+            ]
+            for cc in contract_changes:
+                flags = []
+                if cc.parameters_changed:
+                    flags.append("parameters_changed")
+                if cc.defaults_changed:
+                    flags.append("defaults_changed")
+                if cc.return_annotation_changed:
+                    flags.append("return_annotation_changed")
+                if cc.decorators_changed:
+                    flags.append("decorators_changed")
+                if cc.is_body_only:
+                    flags.append("body_only")
+                flag_str = ", ".join(flags) if flags else "unchanged"
+                lines.append(
+                    f"- {cc.qualified_name} [{flag_str}]: "
+                    f"old={cc.old_signature!r} -> new={cc.new_signature!r}"
+                )
+            sections.append("\n".join(lines))
+
         sections.append(
             "=== TRIAGE INSTRUCTIONS ===\n"
             "Analyze the execution failure and disambiguate the root cause across the canonical taxonomy:\n"
@@ -103,6 +131,7 @@ class CognitiveLLMClassifier:
         target_symbol: Optional[SymbolContract] = None,
         diff_hunk: Optional[DiffHunk] = None,
         diff_content: Optional[str] = None,
+        contract_changes: Sequence[ContractChange] = (),
     ) -> DiagnosisResponseSchema:
         """
         Classifies execution failure using cognitive LLM triage.
@@ -125,6 +154,7 @@ class CognitiveLLMClassifier:
             candidate_code=resolved_candidate_code,
             target_symbol=target_symbol,
             diff_content=resolved_diff_content,
+            contract_changes=contract_changes,
         )
 
         system_instruction = (

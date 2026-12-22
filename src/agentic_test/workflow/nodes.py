@@ -173,6 +173,9 @@ def diagnose_failure_node(
             symbol_by_name.setdefault(s.qualified_name, s)
 
     # 1. Check baseline evidence for failure
+    snapshot_contract_changes = (
+        state.snapshot.contract_changes if state.snapshot and state.snapshot.contract_changes else ()
+    )
     if state.baseline_evidence is not None and state.baseline_evidence.exit_code != 0:
         baseline_diff = (
             "\n".join(h.content for h in state.snapshot.diff_hunks)
@@ -190,6 +193,7 @@ def diagnose_failure_node(
             candidate_code=None,
             target_symbol=baseline_sym,
             diff_content=baseline_diff,
+            contract_changes=snapshot_contract_changes,
         )
         diagnoses_list.append(diag)
 
@@ -221,12 +225,18 @@ def diagnose_failure_node(
                     if matching:
                         candidate_diff = "\n".join(matching)
 
+            candidate_contract_changes = (
+                tuple(c for c in snapshot_contract_changes if c.qualified_name == target_sym)
+                if target_sym
+                else snapshot_contract_changes
+            )
             diag = diagnosis_service.diagnose(
                 evidence=ev,
                 candidate=cand,
                 candidate_code=cand_code,
                 target_symbol=resolved_symbol,
                 diff_content=candidate_diff,
+                contract_changes=candidate_contract_changes,
             )
             diagnoses_list.append(diag)
 

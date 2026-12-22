@@ -79,6 +79,24 @@ class ProjectLayout(BaseModel):
     test_paths: Tuple[Path, ...] = ()
 
 
+class ContractChange(BaseModel):
+    """
+    Immutable baseline-to-current contract drift evidence for a surviving symbol (A-13).
+    Strictly advisory diagnostic evidence; never deterministically overrides FR-20 / SEC-03
+    APPLICATION_BUG protections.
+    """
+    model_config = ConfigDict(frozen=True)
+
+    qualified_name: str
+    old_signature: str
+    new_signature: str
+    parameters_changed: bool = False
+    defaults_changed: bool = False
+    return_annotation_changed: bool = False
+    decorators_changed: bool = False
+    is_body_only: bool = False
+
+
 class RepositorySnapshot(BaseModel):
     """
     Immutable point-in-time capture of the target Git repository.
@@ -114,6 +132,10 @@ class RepositorySnapshot(BaseModel):
     modified_test_files: Tuple[Path, ...] = Field(
         default_factory=tuple,
         description="Eligible current repository-relative test files directly modified or impacted by changed conftest/test helpers (A-16b).",
+    )
+    contract_changes: Tuple[ContractChange, ...] = Field(
+        default_factory=tuple,
+        description="Advisory baseline-to-current contract drift records for surviving symbols (A-13).",
     )
 
 

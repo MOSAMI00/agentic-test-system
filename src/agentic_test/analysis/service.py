@@ -16,6 +16,7 @@ from agentic_test.analysis.discovery import TestDiscovery
 from agentic_test.analysis.git_service import GitService, ReferenceFileNotFoundError
 from agentic_test.core.models import (
     ChangeType,
+    ContractChange,
     ProjectLayout,
     RepositorySnapshot,
     RepositoryValidationError,
@@ -214,6 +215,10 @@ class AnalysisService:
                 reconciliation_targets.add((hunk.file_path, hunk.file_path))
 
         surviving_qualnames = {s.qualified_name for s in all_symbols}
+        current_by_qualname: Dict[str, SymbolContract] = {s.qualified_name: s for s in all_symbols}
+        affected_qualnames: Set[str] = {s.qualified_name for s in affected_symbols}
+        contract_changes_list: List[ContractChange] = []
+        seen_contract_changes: Set[str] = set()
 
         for lookup_path, target_path in sorted(
             reconciliation_targets, key=lambda pair: (pair[0].as_posix(), pair[1].as_posix())
@@ -249,12 +254,36 @@ class AnalysisService:
                 has_diff_syntax_error = True
                 continue
 
-            # Identify symbols present in baseline AST that are absent from surviving AST
+            # Identify symbols present in baseline AST that are absent from surviving AST,
+            # and compare surviving baseline symbols for advisory ContractChange evidence (A-13).
             file_hunks = [
                 h for h in diff_hunks if normalize_repo_rel_posix(h.file_path, repo_path) == target_norm
             ]
             for sym in base_symbols:
                 if sym.qualified_name in surviving_qualnames:
+                    cur_sym = current_by_qualname.get(sym.qualified_name)
+                    if cur_sym is not None and sym.qualified_name not in seen_contract_changes:
+                        change = self._compare_symbol_contract(sym, cur_sym)
+                        if not change.is_body_only:
+                            contract_changes_list.append(change)
+                            seen_contract_changes.add(sym.qualified_name)
+                            if sym.qualified_name not in affected_qualnames:
+                                affected_symbols.append(
+                                    SymbolContract(
+                                        qualified_name=cur_sym.qualified_name,
+                                        symbol_type=cur_sym.symbol_type,
+                                        file_path=cur_sym.file_path,
+                                        line_range=cur_sym.line_range,
+                                        signature=cur_sym.signature,
+                                        docstring=cur_sym.docstring,
+                                        dependencies=cur_sym.dependencies,
+                                        is_affected=True,
+                                    )
+                                )
+                                affected_qualnames.add(sym.qualified_name)
+                        elif sym.qualified_name in affected_qualnames:
+                            contract_changes_list.append(change)
+                            seen_contract_changes.add(sym.qualified_name)
                     continue
 
                 sym_start, sym_end = sym.line_range
@@ -326,6 +355,101 @@ class AnalysisService:
             all_symbols=tuple(all_symbols),
             project_layout=project_layout,
             modified_test_files=modified_test_files,
+            contract_changes=tuple(
+                sorted(contract_changes_list, key=lambda c: c.qualified_name)
+            ),
+        )
+
+    @staticmethod
+    def _split_decorators_and_header(signature: str) -> tuple[list[str], str]:
+        decorators: list[str] = []
+        headers: list[str] = []
+        for line in signature.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith("@"):
+                decorators.append(stripped)
+            else:
+                headers.append(stripped)
+        return decorators, "\n".join(headers)
+
+    @staticmethod
+    def _parse_func_header(header: str) -> Optional[ast.FunctionDef | ast.AsyncFunctionDef]:
+        last_header = header.splitlines()[-1] if header else ""
+        if not last_header.startswith(("def ", "async def ")):
+            return None
+        try:
+            tree = ast.parse(f"{last_header}:\n    pass\n")
+        except SyntaxError:
+            return None
+        if tree.body and isinstance(tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return tree.body[0]
+        return None
+
+    @classmethod
+    def _compare_symbol_contract(
+        cls,
+        old_sym: SymbolContract,
+        new_sym: SymbolContract,
+    ) -> ContractChange:
+        """
+        Compares baseline and current SymbolContract signatures statically (A-13).
+        Detects parameter, default-value, return-annotation, and decorator drift.
+        """
+        old_decs, old_hdr = cls._split_decorators_and_header(old_sym.signature)
+        new_decs, new_hdr = cls._split_decorators_and_header(new_sym.signature)
+        decorators_changed = old_decs != new_decs
+
+        old_fn = cls._parse_func_header(old_hdr)
+        new_fn = cls._parse_func_header(new_hdr)
+
+        if old_fn is not None and new_fn is not None:
+            def _param_shape(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+                def _fmt_arg(a: ast.arg) -> str:
+                    ann = ast.unparse(a.annotation) if a.annotation is not None else ""
+                    return f"{a.arg}:{ann}"
+
+                posonly = [_fmt_arg(a) for a in fn.args.posonlyargs]
+                args = [_fmt_arg(a) for a in fn.args.args]
+                vararg = _fmt_arg(fn.args.vararg) if fn.args.vararg else ""
+                kwonly = [_fmt_arg(a) for a in fn.args.kwonlyargs]
+                kwarg = _fmt_arg(fn.args.kwarg) if fn.args.kwarg else ""
+                return f"{posonly}|{args}|{vararg}|{kwonly}|{kwarg}"
+
+            def _defaults_shape(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+                pos_defs = [ast.unparse(d) for d in fn.args.defaults]
+                kw_defs = [ast.unparse(d) if d is not None else "None" for d in fn.args.kw_defaults]
+                return f"{pos_defs}|{kw_defs}"
+
+            old_ret = ast.unparse(old_fn.returns) if old_fn.returns is not None else ""
+            new_ret = ast.unparse(new_fn.returns) if new_fn.returns is not None else ""
+
+            parameters_changed = _param_shape(old_fn) != _param_shape(new_fn) or (
+                isinstance(old_fn, ast.AsyncFunctionDef) != isinstance(new_fn, ast.AsyncFunctionDef)
+            )
+            defaults_changed = _defaults_shape(old_fn) != _defaults_shape(new_fn)
+            return_annotation_changed = old_ret != new_ret
+        else:
+            parameters_changed = old_hdr != new_hdr
+            defaults_changed = False
+            return_annotation_changed = False
+
+        is_body_only = not (
+            parameters_changed
+            or defaults_changed
+            or return_annotation_changed
+            or decorators_changed
+        )
+        return ContractChange(
+            qualified_name=new_sym.qualified_name,
+            old_signature=old_sym.signature,
+            new_signature=new_sym.signature,
+            parameters_changed=parameters_changed,
+            defaults_changed=defaults_changed,
+            return_annotation_changed=return_annotation_changed,
+            decorators_changed=decorators_changed,
+            is_body_only=is_body_only,
         )
 
     @staticmethod
