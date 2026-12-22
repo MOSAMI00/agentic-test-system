@@ -12,7 +12,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple, TypedDict
 from pydantic import BaseModel, ConfigDict
 
 from agentic_test.core.models import SymbolContract, SymbolType
-from agentic_test.core.paths import is_excluded_path, read_python_source
+from agentic_test.core.paths import is_excluded_path, is_safe_repo_file, read_python_source
 
 
 class AssociationClassification(str, Enum):
@@ -106,13 +106,19 @@ class TestDiscovery:
 
     __test__ = False
 
-    def __init__(self, target_symbols: Optional[Sequence[SymbolContract]] = None) -> None:
+    def __init__(
+        self,
+        target_symbols: Optional[Sequence[SymbolContract]] = None,
+        repo_root: Optional[Path] = None,
+    ) -> None:
         """
-        Initializes TestDiscovery with an optional target-symbol index.
+        Initializes TestDiscovery with an optional target-symbol index and explicit repository root.
 
         :param target_symbols: Optional sequence of SymbolContract entities used by extract_tested_symbols.
+        :param repo_root: Explicit repository root required for confined test-file content reads (A-19a).
         """
         self._target_symbols: Tuple[SymbolContract, ...] = tuple(target_symbols) if target_symbols else ()
+        self._repo_root: Optional[Path] = repo_root
 
     def discover_test_suites(self, repo_path: Path) -> List[Path]:
         """
@@ -139,21 +145,31 @@ class TestDiscovery:
 
         return sorted(test_files)
 
-    def extract_tested_symbols(self, test_file: Path) -> List[str]:
+    def extract_tested_symbols(
+        self,
+        test_file: Path,
+        repo_root: Optional[Path] = None,
+    ) -> List[str]:
         """
         Extracts qualified names of symbols statically associated with tests in this file.
         Stage 3 Section 4.4.4.1 interface.
 
         Returns only SymbolContract.qualified_name values classified as STATICALLY_ASSOCIATED.
         If no target symbols have been configured on TestDiscovery, returns an empty list.
+        Requires an explicit ``repo_root`` (passed here or to ``__init__``) before reading content.
 
         :param test_file: Discovered test file path.
+        :param repo_root: Optional explicit repository root overriding the instance root.
         :return: Sorted deduplicated list of statically associated target symbol qualified names.
         """
         if not self._target_symbols:
             return []
 
-        associations = self.analyze_associations(test_file, self._target_symbols)
+        associations = self.analyze_associations(
+            test_file,
+            self._target_symbols,
+            repo_root=repo_root,
+        )
         statically_associated = {
             assoc.target_symbol
             for assoc in associations
@@ -165,20 +181,35 @@ class TestDiscovery:
         self,
         test_file: Path,
         target_symbols: Sequence[SymbolContract],
+        repo_root: Optional[Path] = None,
     ) -> Tuple[StaticAssociation, ...]:
         """
         Performs conservative static association analysis between target symbols and a test file.
         Emits records only when the test file contains static evidence relating to a specific symbol.
 
+        Enforces A-19a Option A repository-root confinement before reading content. Fails closed
+        with ``ValueError`` if no explicit ``repo_root`` is configured (passed here or to ``__init__``).
+
         :param test_file: Discovered test file to analyze.
         :param target_symbols: Target SymbolContract sequence to evaluate.
+        :param repo_root: Optional explicit repository root overriding the instance root.
         :return: Deterministically sorted tuple of StaticAssociation audit records.
         """
-        if not test_file.exists() or test_file.is_symlink() or not target_symbols:
+        if not target_symbols:
             return ()
 
+        effective_root = repo_root if repo_root is not None else self._repo_root
+        if effective_root is None:
+            raise ValueError(
+                "TestDiscovery requires an explicit repo_root to read test files safely (A-19a)."
+            )
+
+        if not is_safe_repo_file(effective_root, test_file):
+            return ()
+
+        full_path = test_file if test_file.is_absolute() else (effective_root / test_file)
         try:
-            content = read_python_source(test_file)
+            content = read_python_source(full_path)
             tree = ast.parse(content, filename=str(test_file))
         except (SyntaxError, OSError, UnicodeDecodeError, LookupError):
             return ()

@@ -7,7 +7,7 @@ Verifies FR-05, FR-06, NFR-02, NFR-06, INV-01, INV-02, and INV-03.
 import ast
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Sequence, Tuple
+from typing import Optional, Sequence, Tuple
 import pytest
 
 from agentic_test.analysis.discovery import (
@@ -44,6 +44,7 @@ class MockTestDiscovery(TestDiscovery):
         self,
         test_file: Path,
         target_symbols: Sequence[SymbolContract],
+        repo_root: Optional[Path] = None,
     ) -> Tuple[StaticAssociation, ...]:
         # Return only associations matching the requested test_file (if specified)
         return tuple(
@@ -83,6 +84,12 @@ def _make_snapshot(
     all_symbols: Tuple[SymbolContract, ...] = (),
 ) -> RepositorySnapshot:
     """Helper to create a validated RepositorySnapshot."""
+    for tf in existing_test_files:
+        if not tf.is_absolute():
+            candidate = repo_path / tf
+            if not candidate.exists() and not candidate.is_symlink():
+                candidate.parent.mkdir(parents=True, exist_ok=True)
+                candidate.write_text("", encoding="utf-8")
     return RepositorySnapshot(
         repo_path=repo_path,
         current_commit="1" * 40,

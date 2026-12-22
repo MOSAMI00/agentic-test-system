@@ -151,7 +151,7 @@ def test_a19a_option_a_rejects_external_and_intra_repo_symlinks(tmp_path: Path) 
     assert any("ext_link.py" in e and "outside permitted repository boundary" in e for e in snap.syntax_errors)
     assert not any("leak" in s.qualified_name for s in snap.all_symbols)
 
-    # TestDiscovery.analyze_associations refuses leaf symlink
+    # TestDiscovery.analyze_associations refuses leaf symlink with explicit repo_root
     sym = SymbolContract(
         qualified_name="real.real",
         symbol_type=SymbolType.FUNCTION,
@@ -159,7 +159,7 @@ def test_a19a_option_a_rejects_external_and_intra_repo_symlinks(tmp_path: Path) 
         line_range=(1, 2),
         signature="def real() -> int",
     )
-    assert TestDiscovery().analyze_associations(test_link, [sym]) == ()
+    assert TestDiscovery().analyze_associations(test_link, [sym], repo_root=repo_dir) == ()
 
     # ContextAssembler falls back to signature without reading external symlink
     ext_sym = SymbolContract(
@@ -339,3 +339,155 @@ def test_a03a_untracked_and_gitignore_scope_separation(tmp_path: Path) -> None:
 
     assert analysis_h2 == analysis_h1
     assert exec_h2 != exec_h1
+
+
+# ---------------------------------------------------------------------------
+# A-19a Option (a) Follow-up: TestDiscovery direct & planner confinement
+# ---------------------------------------------------------------------------
+
+def test_a19a_test_discovery_direct_calls_fail_closed_without_repo_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    test_file = tmp_path / "test_calc.py"
+    test_file.write_text("from calc import add\ndef test_add(): assert add(1, 2) == 3\n", encoding="utf-8")
+    sym = SymbolContract(
+        qualified_name="calc.add",
+        symbol_type=SymbolType.FUNCTION,
+        file_path=Path("calc.py"),
+        line_range=(1, 2),
+        signature="def add(a: int, b: int) -> int",
+    )
+
+    read_calls = 0
+
+    def fail_if_read(path: Path) -> str:
+        nonlocal read_calls
+        read_calls += 1
+        raise AssertionError(f"read_python_source must not be called without repo_root: {path}")
+
+    monkeypatch.setattr("agentic_test.analysis.discovery.read_python_source", fail_if_read)
+
+    discovery = TestDiscovery(target_symbols=[sym])
+    with pytest.raises(ValueError, match="repo_root"):
+        discovery.analyze_associations(test_file, [sym])
+
+    with pytest.raises(ValueError, match="repo_root"):
+        discovery.extract_tested_symbols(test_file)
+
+    assert read_calls == 0
+
+
+def test_a19a_test_discovery_enforces_root_and_parent_symlink_confinement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime, timezone
+    from agentic_test.core.models import RepositorySnapshot
+
+    repo_dir = tmp_path / "confined_repo"
+    real_tests = repo_dir / "tests"
+    real_tests.mkdir(parents=True)
+    outside_dir = tmp_path / "outside_tests"
+    outside_dir.mkdir()
+
+    valid_test = real_tests / "test_valid.py"
+    valid_test.write_text(
+        "from calc import add\ndef test_add(): assert add(1, 2) == 3\n",
+        encoding="utf-8",
+    )
+    outside_test = outside_dir / "test_secret.py"
+    outside_test.write_text(
+        "from calc import add\ndef test_secret(): assert add(1, 2) == 3\n",
+        encoding="utf-8",
+    )
+
+    sym = SymbolContract(
+        qualified_name="calc.add",
+        symbol_type=SymbolType.FUNCTION,
+        file_path=Path("calc.py"),
+        line_range=(1, 2),
+        signature="def add(a: int, b: int) -> int",
+        is_affected=True,
+    )
+
+    # Valid root-bound reads succeed via both direct entry points
+    discovery = TestDiscovery(target_symbols=[sym], repo_root=repo_dir)
+    assert len(discovery.analyze_associations(valid_test, [sym])) == 1
+    assert discovery.extract_tested_symbols(valid_test) == ["calc.add"]
+
+    # Create parent-dir symlink and intra-repo file symlink when OS permits
+    linked_parent = repo_dir / "linked_parent"
+    intra_link = real_tests / "test_intra.py"
+    symlinks_created = False
+    try:
+        linked_parent.symlink_to(outside_dir, target_is_directory=True)
+        intra_link.symlink_to(valid_test)
+        symlinks_created = True
+    except OSError:
+        symlinks_created = False
+
+    # Spy on read_python_source to prove rejected paths never reach the content reader
+    read_paths: list[Path] = []
+    real_reader = read_python_source
+
+    def spy_reader(path: Path) -> str:
+        read_paths.append(path)
+        return real_reader(path)
+
+    monkeypatch.setattr("agentic_test.analysis.discovery.read_python_source", spy_reader)
+
+    # Outside absolute path and traversal are rejected before reading
+    assert discovery.analyze_associations(outside_test, [sym]) == ()
+    assert discovery.extract_tested_symbols(outside_test) == []
+    assert discovery.analyze_associations(Path("../outside_tests/test_secret.py"), [sym]) == ()
+    assert discovery.extract_tested_symbols(Path("../outside_tests/test_secret.py")) == []
+    assert read_paths == []
+
+    if not symlinks_created:
+        pytest.skip("OS does not permit creating symlinks in this environment")
+
+    parent_symlink_test = linked_parent / "test_secret.py"
+    assert discovery.analyze_associations(parent_symlink_test, [sym]) == ()
+    assert discovery.extract_tested_symbols(parent_symlink_test) == []
+    assert discovery.analyze_associations(intra_link, [sym]) == ()
+    assert discovery.extract_tested_symbols(intra_link) == []
+    assert read_paths == []
+
+    # Planner-mediated flow passes snapshot.repo_path and rejects unsafe/missing paths without reading
+    planner = ExecutionPlanner(test_discovery=TestDiscovery())
+    snap_unsafe = RepositorySnapshot(
+        repo_path=repo_dir,
+        current_commit="1" * 40,
+        base_commit="0" * 40,
+        branch_name="main",
+        tracked_files=(),
+        existing_test_files=(
+            Path("linked_parent/test_secret.py"),
+            Path("tests/test_intra.py"),
+            Path("tests/test_missing.py"),
+        ),
+        source_tree_hash="a" * 64,
+        is_valid=True,
+        created_at=datetime.now(timezone.utc),
+        diff_hunks=(
+            DiffHunk(
+                file_path=Path("calc.py"),
+                old_start=1,
+                old_lines=2,
+                new_start=1,
+                new_lines=2,
+                change_type=ChangeType.MODIFIED,
+                content="@@ -1,2 +1,2 @@\n+x\n",
+            ),
+        ),
+        affected_symbols=(sym,),
+    )
+    plan_unsafe = planner.plan(snap_unsafe)
+    assert plan_unsafe.existing_tests_to_run == ()
+    assert read_paths == []
+
+    snap_valid = snap_unsafe.model_copy(update={"existing_test_files": (Path("tests/test_valid.py"),)})
+    plan_valid = planner.plan(snap_valid)
+    assert plan_valid.existing_tests_to_run == (Path("tests/test_valid.py"),)
+    assert len(read_paths) == 1

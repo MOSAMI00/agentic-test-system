@@ -25,7 +25,7 @@ def test_discover_test_suites(tmp_path: Path) -> None:
     venv_dir.mkdir()
     (venv_dir / "test_in_venv.py").write_text("def test_venv(): pass\n", encoding="utf-8")
 
-    discovery = TestDiscovery()
+    discovery = TestDiscovery(repo_root=tmp_path)
     suites = discovery.discover_test_suites(tmp_path)
 
     suite_names = [p.name for p in suites]
@@ -40,7 +40,7 @@ def test_extract_tested_symbols_unconfigured_returns_empty_list(tmp_path: Path) 
     test_file.write_text("from calc import add\ndef test_add(): assert add(1, 2) == 3\n", encoding="utf-8")
 
     # Unconfigured TestDiscovery must not guess; returns []
-    discovery = TestDiscovery()
+    discovery = TestDiscovery(repo_root=tmp_path)
     assert discovery.extract_tested_symbols(test_file) == []
 
 
@@ -62,7 +62,7 @@ def test_association_direct_imported_call(tmp_path: Path) -> None:
         signature="def add(a, b)",
     )
 
-    discovery = TestDiscovery(target_symbols=[sym])
+    discovery = TestDiscovery(target_symbols=[sym], repo_root=tmp_path)
     associations = discovery.analyze_associations(test_file, [sym])
 
     assert len(associations) == 1
@@ -97,7 +97,7 @@ def test_association_module_qualified_call(tmp_path: Path) -> None:
         signature="def sub(a, b)",
     )
 
-    discovery = TestDiscovery(target_symbols=[sym])
+    discovery = TestDiscovery(target_symbols=[sym], repo_root=tmp_path)
     associations = discovery.analyze_associations(test_file, [sym])
 
     assert len(associations) == 1
@@ -126,7 +126,7 @@ def test_association_aliased_call(tmp_path: Path) -> None:
         signature="def multiply(a, b)",
     )
 
-    discovery = TestDiscovery(target_symbols=[sym])
+    discovery = TestDiscovery(target_symbols=[sym], repo_root=tmp_path)
     associations = discovery.analyze_associations(test_file, [sym])
 
     assert len(associations) == 1
@@ -162,7 +162,7 @@ def test_association_locally_instantiated_method_call(tmp_path: Path) -> None:
         signature="def clear(self)",
     )
 
-    discovery = TestDiscovery(target_symbols=[cls_sym, method_sym])
+    discovery = TestDiscovery(target_symbols=[cls_sym, method_sym], repo_root=tmp_path)
     associations = discovery.analyze_associations(test_file, [cls_sym, method_sym])
 
     # Method call should be statically associated
@@ -192,7 +192,7 @@ def test_association_awaited_call(tmp_path: Path) -> None:
         signature="async def fetch_data()",
     )
 
-    discovery = TestDiscovery(target_symbols=[sym])
+    discovery = TestDiscovery(target_symbols=[sym], repo_root=tmp_path)
     associations = discovery.analyze_associations(test_file, [sym])
 
     assert len(associations) == 1
@@ -220,7 +220,7 @@ def test_mock_disqualification_patch_decorator(tmp_path: Path) -> None:
         signature="def send_alert(msg)",
     )
 
-    discovery = TestDiscovery(target_symbols=[sym])
+    discovery = TestDiscovery(target_symbols=[sym], repo_root=tmp_path)
     associations = discovery.analyze_associations(test_file, [sym])
 
     assert len(associations) == 1
@@ -253,7 +253,7 @@ def test_mock_disqualification_patch_object_decorator(tmp_path: Path) -> None:
         signature="def start(self)",
     )
 
-    discovery = TestDiscovery(target_symbols=[sym])
+    discovery = TestDiscovery(target_symbols=[sym], repo_root=tmp_path)
     associations = discovery.analyze_associations(test_file, [sym])
 
     assert len(associations) == 1
@@ -282,7 +282,7 @@ def test_mock_disqualification_with_patch(tmp_path: Path) -> None:
         signature="def login()",
     )
 
-    discovery = TestDiscovery(target_symbols=[sym])
+    discovery = TestDiscovery(target_symbols=[sym], repo_root=tmp_path)
     associations = discovery.analyze_associations(test_file, [sym])
 
     assert len(associations) == 1
@@ -310,7 +310,7 @@ def test_mock_disqualification_monkeypatch(tmp_path: Path) -> None:
         signature="def log_msg(m)",
     )
 
-    discovery = TestDiscovery(target_symbols=[sym])
+    discovery = TestDiscovery(target_symbols=[sym], repo_root=tmp_path)
     associations = discovery.analyze_associations(test_file, [sym])
 
     assert len(associations) == 1
@@ -338,7 +338,7 @@ def test_mock_disqualification_mocker_patch(tmp_path: Path) -> None:
         signature="def ping()",
     )
 
-    discovery = TestDiscovery(target_symbols=[sym])
+    discovery = TestDiscovery(target_symbols=[sym], repo_root=tmp_path)
     associations = discovery.analyze_associations(test_file, [sym])
 
     assert len(associations) == 1
@@ -363,7 +363,7 @@ def test_ambiguous_external_fixture(tmp_path: Path) -> None:
         signature="def connect()",
     )
 
-    discovery = TestDiscovery(target_symbols=[sym])
+    discovery = TestDiscovery(target_symbols=[sym], repo_root=tmp_path)
     associations = discovery.analyze_associations(test_file, [sym])
 
     assert len(associations) == 1
@@ -390,7 +390,7 @@ def test_ambiguous_dynamic_dispatch(tmp_path: Path) -> None:
         signature="def execute(action)",
     )
 
-    discovery = TestDiscovery(target_symbols=[sym])
+    discovery = TestDiscovery(target_symbols=[sym], repo_root=tmp_path)
     associations = discovery.analyze_associations(test_file, [sym])
 
     assert len(associations) == 1
@@ -417,7 +417,7 @@ def test_ambiguous_complex_receiver(tmp_path: Path) -> None:
         signature="def prune(self)",
     )
 
-    discovery = TestDiscovery(target_symbols=[sym])
+    discovery = TestDiscovery(target_symbols=[sym], repo_root=tmp_path)
     associations = discovery.analyze_associations(test_file, [sym])
 
     assert len(associations) == 1
@@ -451,7 +451,7 @@ def test_evidence_triggered_emission_omits_unreferenced_symbols(tmp_path: Path) 
         signature="def delete_record(id)",
     )
 
-    discovery = TestDiscovery(target_symbols=[sym_add, sym_delete])
+    discovery = TestDiscovery(target_symbols=[sym_add, sym_delete], repo_root=tmp_path)
     associations = discovery.analyze_associations(test_file, [sym_add, sym_delete])
 
     # Exactly 1 record emitted for sym_add; 0 records emitted for unreferenced sym_delete
@@ -479,7 +479,7 @@ def test_zero_target_code_execution_in_test_discovery(tmp_path: Path) -> None:
         signature="def safe_func()",
     )
 
-    discovery = TestDiscovery(target_symbols=[sym])
+    discovery = TestDiscovery(target_symbols=[sym], repo_root=tmp_path)
     # Pure ast.parse must NOT execute the top-level raise RuntimeError
     associations = discovery.analyze_associations(test_file, [sym])
     assert len(associations) == 1
@@ -506,7 +506,7 @@ def test_mock_disqualification_mocker_patch_object(tmp_path: Path) -> None:
         signature="def start(self)",
     )
 
-    discovery = TestDiscovery(target_symbols=[sym])
+    discovery = TestDiscovery(target_symbols=[sym], repo_root=tmp_path)
     associations = discovery.analyze_associations(test_file, [sym])
 
     assert len(associations) == 1
@@ -536,7 +536,7 @@ def test_mock_disqualification_aliased_patch_decorator_and_aliased_class(tmp_pat
         signature="def start(self)",
     )
 
-    discovery = TestDiscovery(target_symbols=[sym])
+    discovery = TestDiscovery(target_symbols=[sym], repo_root=tmp_path)
     associations = discovery.analyze_associations(test_file, [sym])
 
     assert len(associations) == 1
@@ -562,7 +562,7 @@ def test_ambiguous_unresolved_alias(tmp_path: Path) -> None:
         signature="def action()",
     )
 
-    discovery = TestDiscovery(target_symbols=[sym])
+    discovery = TestDiscovery(target_symbols=[sym], repo_root=tmp_path)
     associations = discovery.analyze_associations(test_file, [sym])
 
     assert len(associations) == 1
@@ -592,7 +592,7 @@ def test_ambiguous_external_helper(tmp_path: Path) -> None:
         signature="def execute_task()",
     )
 
-    discovery = TestDiscovery(target_symbols=[sym])
+    discovery = TestDiscovery(target_symbols=[sym], repo_root=tmp_path)
     associations = discovery.analyze_associations(test_file, [sym])
 
     assert len(associations) == 1
@@ -633,7 +633,7 @@ def test_mock_disqualification_same_symbol_distinct_modules(tmp_path: Path) -> N
         signature="def execute()",
     )
 
-    discovery = TestDiscovery(target_symbols=[sym_b, sym_a])
+    discovery = TestDiscovery(target_symbols=[sym_b, sym_a], repo_root=tmp_path)
     assocs = discovery.analyze_associations(test_file, [sym_b, sym_a])
 
     # sym_a is mocked and therefore UNSUPPORTED
@@ -676,7 +676,7 @@ def test_positive_call_same_symbol_distinct_modules(tmp_path: Path) -> None:
         signature="def execute()",
     )
 
-    discovery = TestDiscovery(target_symbols=[sym_my_pkg_foo, sym_foo])
+    discovery = TestDiscovery(target_symbols=[sym_my_pkg_foo, sym_foo], repo_root=tmp_path)
     assocs = discovery.analyze_associations(test_file, [sym_my_pkg_foo, sym_foo])
 
     # foo.execute matches directly
@@ -712,7 +712,7 @@ def test_module_qualified_chained_attribute_call(tmp_path: Path) -> None:
         signature="def execute()",
     )
 
-    discovery = TestDiscovery(target_symbols=[sym_a])
+    discovery = TestDiscovery(target_symbols=[sym_a], repo_root=tmp_path)
     assocs = discovery.analyze_associations(test_file, [sym_a])
 
     assert len(assocs) == 1
@@ -758,7 +758,7 @@ def test_modules_match_directional_precision_prevents_shallower_symbol_match(tmp
         signature="def run()",
     )
 
-    discovery = TestDiscovery()
+    discovery = TestDiscovery(repo_root=tmp_path)
     assocs = discovery.analyze_associations(test_file, [sym_shallower, sym_exact, sym_prefixed])
 
     matched_targets = {
