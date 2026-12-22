@@ -6,7 +6,7 @@ Adheres strictly to Stage 2 Section 4.3.3 and the Human-Approved Option A decisi
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Literal, Optional, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -66,6 +66,19 @@ class SymbolContract(BaseModel):
     is_affected: bool = False
 
 
+class ProjectLayout(BaseModel):
+    """
+    Immutable static description of a target repository's layout and test configuration.
+    Shared by Analysis, Validation, and Execution (A-15a, D-02 resolved to test_paths).
+    """
+    model_config = ConfigDict(frozen=True)
+
+    layout_kind: Literal["src", "flat", "custom"] = "flat"
+    source_roots: Tuple[Path, ...] = (Path("."),)
+    pythonpaths: Tuple[Path, ...] = ()
+    test_paths: Tuple[Path, ...] = ()
+
+
 class RepositorySnapshot(BaseModel):
     """
     Immutable point-in-time capture of the target Git repository.
@@ -93,6 +106,10 @@ class RepositorySnapshot(BaseModel):
     all_symbols: Tuple[SymbolContract, ...] = Field(
         default_factory=tuple,
         description="All parsed application symbols discovered in repository.",
+    )
+    project_layout: ProjectLayout = Field(
+        default_factory=ProjectLayout,
+        description="Static project layout discovered from repository configuration (A-15a).",
     )
 
 

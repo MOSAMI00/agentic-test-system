@@ -11,12 +11,13 @@ import tempfile
 from typing import Dict, List, Optional, Tuple
 import uuid
 
-from agentic_test.core.models import TestCandidate, ValidationStatus
+from agentic_test.core.models import ProjectLayout, TestCandidate, ValidationStatus
 from agentic_test.core.protocols.sandbox import (
     ExecutionRawResult,
     SandboxConfig,
     SandboxManager,
 )
+from agentic_test.core.topology import build_container_pythonpath, discover_project_layout
 from agentic_test.execution.runner import PytestRunner
 from agentic_test.execution.staging import CandidateStagingArea, StagingValidationError
 from agentic_test.validation.base import BaseValidator
@@ -51,6 +52,7 @@ class CollectionValidator(BaseValidator):
         pids_limit: int = 100,
         environment_vars: Optional[Dict[str, str]] = None,
         keep_artifacts: bool = False,
+        project_layout: Optional[ProjectLayout] = None,
     ) -> None:
         if timeout_sec <= 0:
             raise ValueError(f"timeout_sec must be positive, got {timeout_sec}")
@@ -67,6 +69,7 @@ class CollectionValidator(BaseValidator):
         self._pids_limit = pids_limit
         self._environment_vars = dict(environment_vars or {})
         self._keep_artifacts = keep_artifacts
+        self._project_layout: Optional[ProjectLayout] = project_layout
 
     @property
     def gate_name(self) -> str:
@@ -84,39 +87,24 @@ class CollectionValidator(BaseValidator):
     def runner(self) -> PytestRunner:
         return self._runner
 
+    def _resolve_layout(self) -> ProjectLayout:
+        if self._project_layout is not None:
+            return self._project_layout
+        if self._source_root is not None and self._source_root.is_dir():
+            return discover_project_layout(self._source_root)
+        return ProjectLayout()
+
     def _build_container_env(self) -> Dict[str, str]:
         """
-        Builds the environment dictionary for the container, ensuring PYTHONPATH includes
-        the workspace, repository root, source tree (/workspace/src/src), and any custom
-        pythonpaths defined in pyproject.toml.
+        Builds the environment dictionary for the container using the shared
+        ``ProjectLayout`` projected into container mount paths (A-15a).
         """
         env_vars = dict(self._environment_vars)
-        python_paths = ["/workspace/src", "/workspace"]
-        if self._source_root is not None and self._source_root.is_dir():
-            # If target repo has a src/ directory, include it in PYTHONPATH
-            if (self._source_root / "src").is_dir():
-                python_paths.insert(0, "/workspace/src/src")
-            # If pyproject.toml defines custom pytest pythonpath, include those paths too
-            pyproject_file = self._source_root / "pyproject.toml"
-            if pyproject_file.is_file():
-                try:
-                    import tomllib
-                    with open(pyproject_file, "rb") as f:
-                        data = tomllib.load(f)
-                    custom_paths = data.get("tool", {}).get("pytest", {}).get("ini_options", {}).get("pythonpath", [])
-                    if isinstance(custom_paths, list):
-                        for cp in custom_paths:
-                            container_p = f"/workspace/src/{cp.strip('/')}"
-                            if container_p not in python_paths:
-                                python_paths.insert(0, container_p)
-                except Exception:
-                    pass
-
-        base_pythonpath = ":".join(python_paths)
-        if "PYTHONPATH" not in env_vars:
-            env_vars["PYTHONPATH"] = base_pythonpath
-        else:
-            env_vars["PYTHONPATH"] = f"{base_pythonpath}:{env_vars['PYTHONPATH']}"
+        layout = self._resolve_layout()
+        env_vars["PYTHONPATH"] = build_container_pythonpath(
+            layout,
+            existing_pythonpath=env_vars.get("PYTHONPATH"),
+        )
         return env_vars
 
     def validate(

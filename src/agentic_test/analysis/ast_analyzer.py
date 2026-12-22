@@ -27,8 +27,21 @@ def normalize_repo_rel_posix(path: Path, root_path: Optional[Path] = None) -> st
     return posixpath.normpath(candidate.as_posix())
 
 
-def _derive_module_name(file_path: Path, root_path: Optional[Path] = None) -> str:
-    """Derives a normalized Python module name from a file path."""
+def _derive_module_name(
+    file_path: Path,
+    root_path: Optional[Path] = None,
+    source_roots: Tuple[Path, ...] = (),
+) -> str:
+    """
+    Derives a normalized Python module name from a file path (A-06c).
+
+    - Matches against ``source_roots`` using complete path components and selects
+      the most specific (longest) matching source root.
+    - Strips ``src/`` only when it is a non-package source root (no ``src/__init__.py``).
+    - Preserves ``src.<mod>`` when ``src/__init__.py`` makes ``src`` a package.
+    - Supports custom roots (e.g. ``lib/``), overlapping roots, and PEP 420 namespace
+      packages without requiring ``__init__.py`` in every directory.
+    """
     if root_path is not None:
         try:
             rel_path = file_path.resolve().relative_to(root_path.resolve())
@@ -41,9 +54,26 @@ def _derive_module_name(file_path: Path, root_path: Optional[Path] = None) -> st
     if not parts:
         return file_path.stem
 
-    # Strip known root prefixes like 'src' if present at start
-    if parts and parts[0] == "src":
-        parts = parts[1:]
+    matched_prefix_len: Optional[int] = None
+    if source_roots:
+        for sroot in source_roots:
+            root_parts = () if sroot == Path(".") else sroot.parts
+            rlen = len(root_parts)
+            if rlen == 0:
+                if matched_prefix_len is None or 0 > matched_prefix_len:
+                    matched_prefix_len = 0
+            elif len(parts) > rlen and tuple(parts[:rlen]) == root_parts:
+                if matched_prefix_len is None or rlen > matched_prefix_len:
+                    matched_prefix_len = rlen
+
+    if matched_prefix_len is not None:
+        parts = parts[matched_prefix_len:]
+    elif parts[0] == "src":
+        # Fallback when no explicit source_roots were supplied:
+        # strip leading 'src' only if src is NOT itself a Python package.
+        src_is_pkg = root_path is not None and (root_path / "src" / "__init__.py").is_file()
+        if not src_is_pkg:
+            parts = parts[1:]
 
     if not parts:
         return file_path.stem
@@ -101,13 +131,22 @@ class PythonASTAnalyzer(CodeAnalyzer):
         """
         self._root_path = root_path
 
-    def parse_symbols(self, file_path: Path, content: str) -> List[SymbolContract]:
+    def parse_symbols(
+        self,
+        file_path: Path,
+        content: str,
+        root_path: Optional[Path] = None,
+        source_roots: Tuple[Path, ...] = (),
+    ) -> List[SymbolContract]:
         """
         Statically parses Python source code content into structured SymbolContract entities.
-        Does NOT execute or import the parsed code. Preserves two-argument CodeAnalyzer protocol.
+        Does NOT execute or import the parsed code. Preserves two-argument calls with
+        optional layout context keywords (A-06a, A-06c).
 
         :param file_path: Path to the target source file.
         :param content: Raw UTF-8 source code string.
+        :param root_path: Optional repository root overriding the instance root.
+        :param source_roots: Optional repository-relative source roots from ProjectLayout.
         :return: List of parsed callable symbols (functions, methods, classes).
         :raises SyntaxParsingError: If source contains unrecoverable syntax errors.
         """
@@ -116,7 +155,12 @@ class PythonASTAnalyzer(CodeAnalyzer):
         except SyntaxError as err:
             raise SyntaxParsingError(f"Syntax error parsing {file_path}: {err}") from err
 
-        module_name = _derive_module_name(file_path, self._root_path)
+        effective_root = root_path if root_path is not None else self._root_path
+        module_name = _derive_module_name(
+            file_path,
+            effective_root,
+            source_roots=source_roots,
+        )
         symbols: List[SymbolContract] = []
 
         for node in tree.body:

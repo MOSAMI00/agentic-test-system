@@ -5,7 +5,7 @@ Decouples static source-code parsing and symbol extraction from underlying parse
 """
 
 from pathlib import Path
-from typing import List, Protocol, runtime_checkable
+from typing import List, Optional, Protocol, Tuple, runtime_checkable
 
 from agentic_test.core.models import DiffHunk, SymbolContract
 
@@ -22,13 +22,21 @@ class CodeAnalyzer(Protocol):
     from underlying parser implementations (Python ast, Tree-sitter, etc.).
     """
 
-    def parse_symbols(self, file_path: Path, content: str) -> List[SymbolContract]:
+    def parse_symbols(
+        self,
+        file_path: Path,
+        content: str,
+        root_path: Optional[Path] = None,
+        source_roots: Tuple[Path, ...] = (),
+    ) -> List[SymbolContract]:
         """
         Statically parses source code content into structured SymbolContract entities.
         Must operate deterministically and NEVER execute the parsed code.
 
         :param file_path: Absolute or relative path to the source file.
         :param content: Raw UTF-8 source code string.
+        :param root_path: Optional repository root for layout-aware module naming (A-06a).
+        :param source_roots: Optional repository-relative source roots from ProjectLayout (A-06a).
         :return: List of parsed callable symbols (functions, methods, classes).
         :raises SyntaxParsingError: If source contains unrecoverable syntax errors.
         """

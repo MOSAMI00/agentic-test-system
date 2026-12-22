@@ -21,6 +21,7 @@ from agentic_test.core.models import (
 )
 from agentic_test.core.paths import is_safe_repo_file, read_python_source
 from agentic_test.core.protocols.analyzer import CodeAnalyzer, SyntaxParsingError
+from agentic_test.core.topology import discover_project_layout
 
 
 class AnalysisService:
@@ -73,13 +74,12 @@ class AnalysisService:
         tracked_files = git_svc.list_tracked_files()
         existing_test_files = git_svc.list_existing_test_files()
 
-        # Configure analyzer with explicit repository root if not pre-configured
-        if self._analyzer is not None:
-            analyzer = self._analyzer
-            if isinstance(analyzer, PythonASTAnalyzer) and analyzer._root_path is None:
-                analyzer = PythonASTAnalyzer(root_path=repo_path)
-        else:
-            analyzer = PythonASTAnalyzer(root_path=repo_path)
+        project_layout = discover_project_layout(repo_path)
+
+        # Configure analyzer through the CodeAnalyzer protocol without isinstance checks (A-06a)
+        analyzer: CodeAnalyzer = (
+            self._analyzer if self._analyzer is not None else PythonASTAnalyzer(root_path=repo_path)
+        )
 
         all_symbols: List[SymbolContract] = []
         syntax_errors: List[str] = []
@@ -129,7 +129,12 @@ class AnalysisService:
                 continue
 
             try:
-                symbols = analyzer.parse_symbols(rel_path, content)
+                symbols = analyzer.parse_symbols(
+                    rel_path,
+                    content,
+                    root_path=repo_path,
+                    source_roots=project_layout.source_roots,
+                )
                 all_symbols.extend(symbols)
             except SyntaxParsingError as err:
                 # Per-file syntax isolation: record error and continue to valid files
@@ -224,7 +229,12 @@ class AnalysisService:
                 continue
 
             try:
-                base_symbols = analyzer.parse_symbols(lookup_path, base_content)
+                base_symbols = analyzer.parse_symbols(
+                    lookup_path,
+                    base_content,
+                    root_path=repo_path,
+                    source_roots=project_layout.source_roots,
+                )
             except SyntaxParsingError as err:
                 # A-07a / A-07b: Same explicit rule for reference-version parse failures.
                 syntax_errors.append(f"[base:{resolved_base[:8]}] {lookup_path}: {err}")
@@ -283,6 +293,7 @@ class AnalysisService:
             deleted_symbols=tuple(deleted_symbols),
             syntax_errors=tuple(syntax_errors),
             all_symbols=tuple(all_symbols),
+            project_layout=project_layout,
         )
 
     @staticmethod

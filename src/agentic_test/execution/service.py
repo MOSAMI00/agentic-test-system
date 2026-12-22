@@ -18,6 +18,7 @@ from agentic_test.core.paths import hash_relative_files, is_excluded_path
 from agentic_test.core.models import (
     ExecutionEvidence,
     ExecutionPlan,
+    ProjectLayout,
     TestCandidate,
     ValidationStatus,
 )
@@ -25,6 +26,11 @@ from agentic_test.core.protocols.sandbox import (
     ExecutionRawResult,
     SandboxConfig,
     SandboxManager,
+)
+from agentic_test.core.topology import (
+    build_container_pythonpath,
+    default_container_cov_source,
+    discover_project_layout,
 )
 from agentic_test.execution.coverage import CoverageExtractor, CoverageMetrics
 from agentic_test.execution.runner import PytestRunner, TestRunSummary
@@ -160,6 +166,7 @@ class ExecutionService:
         cov_branch: bool = True,
         environment_vars: Optional[Dict[str, str]] = None,
         keep_artifacts: bool = False,
+        project_layout: Optional[ProjectLayout] = None,
     ) -> None:
         """
         Initializes the ExecutionService orchestrator.
@@ -206,7 +213,12 @@ class ExecutionService:
         self._memory_limit = memory_limit
         self._cpu_quota = cpu_quota
         self._pids_limit = pids_limit
-        self._cov_source = cov_source
+        self._project_layout: Optional[ProjectLayout] = project_layout
+        self._cov_source = (
+            default_container_cov_source(self._resolve_layout(), fallback=cov_source)
+            if cov_source == "/workspace/src"
+            else cov_source
+        )
         self._cov_branch = bool(cov_branch)
         self._environment_vars = dict(environment_vars or {})
         self._keep_artifacts = keep_artifacts
@@ -261,39 +273,22 @@ class ExecutionService:
         """Populated ExecutionEvidence record from the most recent execution, if available."""
         return self._last_evidence
 
+    def _resolve_layout(self) -> ProjectLayout:
+        if self._project_layout is not None:
+            return self._project_layout
+        return discover_project_layout(self._source_root)
+
     def _build_container_env(self) -> Dict[str, str]:
         """
-        Builds the environment dictionary for the container, ensuring PYTHONPATH includes
-        the workspace, repository root, source tree (/workspace/src/src), and any custom
-        pythonpaths defined in pyproject.toml.
+        Builds the environment dictionary for the container using the shared
+        ``ProjectLayout`` projected into container mount paths (A-15a).
         """
         env_vars = dict(self._environment_vars)
-        python_paths = ["/workspace/src", "/workspace"]
-        if self._source_root is not None and self._source_root.is_dir():
-            # If target repo has a src/ directory, include it in PYTHONPATH
-            if (self._source_root / "src").is_dir():
-                python_paths.insert(0, "/workspace/src/src")
-            # If pyproject.toml defines custom pytest pythonpath, include those paths too
-            pyproject_file = self._source_root / "pyproject.toml"
-            if pyproject_file.is_file():
-                try:
-                    import tomllib
-                    with open(pyproject_file, "rb") as f:
-                        data = tomllib.load(f)
-                    custom_paths = data.get("tool", {}).get("pytest", {}).get("ini_options", {}).get("pythonpath", [])
-                    if isinstance(custom_paths, list):
-                        for cp in custom_paths:
-                            container_p = f"/workspace/src/{cp.strip('/')}"
-                            if container_p not in python_paths:
-                                python_paths.insert(0, container_p)
-                except Exception:
-                    pass
-
-        base_pythonpath = ":".join(python_paths)
-        if "PYTHONPATH" not in env_vars:
-            env_vars["PYTHONPATH"] = base_pythonpath
-        else:
-            env_vars["PYTHONPATH"] = f"{base_pythonpath}:{env_vars['PYTHONPATH']}"
+        layout = self._resolve_layout()
+        env_vars["PYTHONPATH"] = build_container_pythonpath(
+            layout,
+            existing_pythonpath=env_vars.get("PYTHONPATH"),
+        )
         return env_vars
 
     def execute_candidate(
