@@ -17,6 +17,7 @@ from agentic_test.core.models import (
     ExecutionPlan,
     RepositorySnapshot,
 )
+from agentic_test.core.paths import is_safe_repo_file
 from agentic_test.planning.rules import (
     compute_decision_hash,
     evaluate_bootstrap_rules,
@@ -80,6 +81,17 @@ class ExecutionPlanner:
                     if test_file.is_absolute()
                     else (snapshot.repo_path / test_file)
                 )
+                try:
+                    missing_in_repo = (
+                        not resolved_test_path.exists()
+                        and not resolved_test_path.is_symlink()
+                        and ".." not in test_file.parts
+                        and resolved_test_path.resolve().is_relative_to(snapshot.repo_path.resolve())
+                    )
+                except OSError:
+                    missing_in_repo = False
+                if not missing_in_repo and not is_safe_repo_file(snapshot.repo_path, resolved_test_path):
+                    continue
 
                 associations = self._test_discovery.analyze_associations(
                     resolved_test_path,

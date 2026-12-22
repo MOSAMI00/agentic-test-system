@@ -9,6 +9,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from pydantic import BaseModel, ConfigDict, Field
 
 from agentic_test.core.models import DiffHunk, SymbolContract
+from agentic_test.core.paths import is_safe_repo_file, read_python_source
 from agentic_test.core.protocols.llm import LLMService
 from agentic_test.generation.exceptions import ContextBudgetExceededError
 
@@ -127,14 +128,19 @@ class ContextAssembler:
         else:
             full_path = target_symbol.file_path
 
-        if full_path.is_file():
+        can_read = (
+            is_safe_repo_file(repo_root, full_path)
+            if repo_root is not None
+            else full_path.is_file() and not full_path.is_symlink()
+        )
+        if can_read:
             try:
-                lines = full_path.read_text(encoding="utf-8").splitlines()
+                lines = read_python_source(full_path).splitlines()
                 start, end = target_symbol.line_range
                 # line_range is 1-indexed [start, end]
                 symbol_lines = lines[max(0, start - 1) : end]
                 return "\n".join(symbol_lines)
-            except Exception:
+            except (OSError, UnicodeDecodeError, LookupError, SyntaxError):
                 pass
 
         # Fallback to signature + docstring

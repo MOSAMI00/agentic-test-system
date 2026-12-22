@@ -14,7 +14,7 @@ import uuid
 
 from pydantic import BaseModel, ConfigDict
 
-from agentic_test.analysis.git_service import is_excluded_path
+from agentic_test.core.paths import hash_relative_files, is_excluded_path
 from agentic_test.core.models import (
     ExecutionEvidence,
     ExecutionPlan,
@@ -80,27 +80,18 @@ def compute_tree_hash(root: Path) -> str:
             pass
         return hasher.hexdigest()
 
-    # Collect non-excluded files in deterministic sorted order
-    files: List[Path] = []
+    # Collect non-excluded files in deterministic sorted order (disk-based INV-02 scope)
+    rel_files: List[Path] = []
     for p in root.rglob("*"):
         if p.is_file():
             try:
                 rel = p.relative_to(root)
             except ValueError:
                 continue
-            if not is_excluded_path(rel):
-                files.append(p)
+            if not is_excluded_path(rel, repo_root=root):
+                rel_files.append(rel)
 
-    files.sort()
-    for f in files:
-        try:
-            rel_str = f.relative_to(root).as_posix()
-            content_hash = hashlib.sha256(f.read_bytes()).hexdigest()
-            hasher.update(f"{rel_str}:{content_hash}\n".encode("utf-8"))
-        except OSError:
-            continue
-
-    return hasher.hexdigest()
+    return hash_relative_files(root, rel_files)
 
 
 class ExecutionService:

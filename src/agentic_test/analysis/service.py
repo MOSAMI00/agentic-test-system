@@ -12,13 +12,14 @@ from typing import List, Optional, Set
 
 from agentic_test.analysis.ast_analyzer import PythonASTAnalyzer, normalize_repo_rel_posix
 from agentic_test.analysis.discovery import TestDiscovery
-from agentic_test.analysis.git_service import GitService
+from agentic_test.analysis.git_service import GitService, ReferenceFileNotFoundError
 from agentic_test.core.models import (
     ChangeType,
     RepositorySnapshot,
     RepositoryValidationError,
     SymbolContract,
 )
+from agentic_test.core.paths import is_safe_repo_file, read_python_source
 from agentic_test.core.protocols.analyzer import CodeAnalyzer, SyntaxParsingError
 
 
@@ -101,18 +102,16 @@ class AnalysisService:
         )
         analyzable_files_norm = {normalize_repo_rel_posix(f, repo_path) for f in analyzable_files}
 
-        # Traverse analyzable Python files and parse symbols statically
-        repo_root_resolved = repo_path.resolve()
+        # Traverse analyzable Python files with A-19a confinement and A-18b strict decoding
         for rel_path in analyzable_files:
             if rel_path.suffix != ".py":
                 continue
 
             rel_norm = normalize_repo_rel_posix(rel_path, repo_path)
-            if rel_path.name == "conftest.py" and not self._is_safe_a18a_test_read(
-                repo_path, repo_root_resolved, rel_path
-            ):
+            if not is_safe_repo_file(repo_path, rel_path):
+                label = "conftest.py" if rel_path.name == "conftest.py" else "file"
                 syntax_errors.append(
-                    f"{rel_path}: Refused to read conftest.py outside permitted repository boundary."
+                    f"{rel_path}: Refused to read {label} outside permitted repository boundary."
                 )
                 failed_current_files.add(rel_norm)
                 if rel_norm in diff_files_norm:
@@ -120,12 +119,9 @@ class AnalysisService:
                 continue
 
             abs_path = repo_path / rel_path
-            if not abs_path.is_file():
-                continue
-
             try:
-                content = abs_path.read_text(encoding="utf-8", errors="replace")
-            except OSError as err:
+                content = read_python_source(abs_path)
+            except (OSError, UnicodeDecodeError, LookupError, SyntaxError) as err:
                 syntax_errors.append(f"{rel_path}: {err}")
                 failed_current_files.add(rel_norm)
                 if rel_norm in diff_files_norm:
@@ -142,11 +138,9 @@ class AnalysisService:
                 if rel_norm in diff_files_norm:
                     has_diff_syntax_error = True
 
-        # A-18a: Statically syntax-check existing test files not already parsed above
-        # (conftest.py is currently inside analyzable_files and checked without duplication).
-        # Verify repository-root boundary and reject symlinks at the read point (minimal
-        # safeguard for A-18a reads only; full A-19a remains deferred to WP-02).
-        # A parse/read/confinement failure in a changed test file invalidates the snapshot;
+        # A-18a / A-19a / A-18b: Statically syntax-check existing test files not already parsed
+        # above (conftest.py is currently inside analyzable_files and checked without duplication).
+        # A parse/read/decode/confinement failure in a changed test file invalidates the snapshot;
         # unchanged test file failures are recorded as non-blocking warnings.
         test_files_to_check = sorted(
             f
@@ -155,7 +149,7 @@ class AnalysisService:
         )
         for rel_path in test_files_to_check:
             rel_norm = normalize_repo_rel_posix(rel_path, repo_path)
-            if not self._is_safe_a18a_test_read(repo_path, repo_root_resolved, rel_path):
+            if not is_safe_repo_file(repo_path, rel_path):
                 syntax_errors.append(
                     f"{rel_path}: Refused to read test file outside permitted repository boundary."
                 )
@@ -163,13 +157,10 @@ class AnalysisService:
                     has_diff_syntax_error = True
                 continue
 
-            abs_path = (repo_path / rel_path).resolve()
-            if not abs_path.is_file():
-                continue
-
+            abs_path = repo_path / rel_path
             try:
-                test_content = abs_path.read_text(encoding="utf-8", errors="replace")
-            except OSError as err:
+                test_content = read_python_source(abs_path)
+            except (OSError, UnicodeDecodeError, LookupError, SyntaxError) as err:
                 syntax_errors.append(f"{rel_path}: {err}")
                 if rel_norm in diff_files_norm:
                     has_diff_syntax_error = True
@@ -206,7 +197,11 @@ class AnalysisService:
             rel_norm = normalize_repo_rel_posix(rel_path, repo_path)
             try:
                 base_content = git_svc.get_file_content_at_commit(resolved_base, rel_path)
-            except (RepositoryValidationError, OSError, UnicodeDecodeError) as err:
+            except ReferenceFileNotFoundError:
+                # A-18b: Confirmed absence at the reference commit means there are no
+                # baseline symbols to reconcile as deleted; not a read/decode failure.
+                continue
+            except (RepositoryValidationError, OSError, UnicodeDecodeError, LookupError, SyntaxError) as err:
                 # A-07a / A-07b: When deletion reconciliation is required for an in-scope file
                 # and its reference version cannot be read, record the cause, infer no deletion
                 # for that file, and invalidate the snapshot. A known surviving affected symbol
@@ -276,33 +271,6 @@ class AnalysisService:
             syntax_errors=tuple(syntax_errors),
             all_symbols=tuple(all_symbols),
         )
-
-    @staticmethod
-    def _is_safe_a18a_test_read(repo_path: Path, repo_root_resolved: Path, rel_path: Path) -> bool:
-        """
-        Minimal repository-confinement guard scoped strictly to A-18a static test-file reads.
-        Rejects absolute paths, parent traversals, symlinks at any path component below
-        repo_path, and targets resolving outside repo_root_resolved.
-        Does NOT complete the broader A-19a confinement work in WP-02.
-        """
-        if rel_path.is_absolute() or ".." in rel_path.parts:
-            return False
-
-        curr = repo_path
-        for part in rel_path.parts:
-            curr = curr / part
-            if curr.is_symlink():
-                return False
-
-        try:
-            resolved = curr.resolve()
-        except OSError:
-            return False
-
-        if not resolved.is_relative_to(repo_root_resolved):
-            return False
-
-        return resolved.is_file()
 
     @staticmethod
     def _is_file_in_diff(

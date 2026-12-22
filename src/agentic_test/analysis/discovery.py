@@ -11,8 +11,8 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple, TypedDict
 
 from pydantic import BaseModel, ConfigDict
 
-from agentic_test.analysis.git_service import is_excluded_path
 from agentic_test.core.models import SymbolContract, SymbolType
+from agentic_test.core.paths import is_excluded_path, read_python_source
 
 
 class AssociationClassification(str, Enum):
@@ -127,7 +127,11 @@ class TestDiscovery:
             return test_files
 
         for file_path in repo_path.rglob("*.py"):
-            if is_excluded_path(file_path):
+            try:
+                rel_path = file_path.relative_to(repo_path)
+            except ValueError:
+                continue
+            if is_excluded_path(rel_path, repo_root=repo_path):
                 continue
             name = file_path.name
             if name.startswith("test_") or name.endswith("_test.py"):
@@ -170,13 +174,13 @@ class TestDiscovery:
         :param target_symbols: Target SymbolContract sequence to evaluate.
         :return: Deterministically sorted tuple of StaticAssociation audit records.
         """
-        if not test_file.exists() or not target_symbols:
+        if not test_file.exists() or test_file.is_symlink() or not target_symbols:
             return ()
 
         try:
-            content = test_file.read_bytes().decode("utf-8", errors="replace")
+            content = read_python_source(test_file)
             tree = ast.parse(content, filename=str(test_file))
-        except (SyntaxError, OSError):
+        except (SyntaxError, OSError, UnicodeDecodeError, LookupError):
             return ()
 
         # Build imports map

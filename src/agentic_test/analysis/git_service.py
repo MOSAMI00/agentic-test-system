@@ -5,7 +5,6 @@ Adheres strictly to FR-01, FR-02, NFR-01, and Stage 3 Section 4.4.4.1.
 
 import configparser
 from datetime import datetime, timezone
-import hashlib
 from pathlib import Path
 import re
 from typing import List, Optional, Set, Tuple
@@ -19,46 +18,26 @@ from agentic_test.core.models import (
     RepositorySnapshot,
     RepositoryValidationError,
 )
-
-# Standard directory names and file patterns excluded from static ingestion (FR-01, FR-02)
-EXCLUDED_DIR_NAMES: Set[str] = {
-    ".git",
-    ".agentic_test",
-    ".venv",
-    "venv",
-    "env",
-    "__pycache__",
-    ".pytest_cache",
-    ".mypy_cache",
-    ".ruff_cache",
-    ".tox",
-    ".eggs",
-    "build",
-    "dist",
-}
-
-BINARY_EXTENSIONS: Set[str] = {
-    ".pyc", ".pyo", ".pyd", ".so", ".dll", ".dylib", ".exe",
-    ".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf", ".zip",
-    ".tar", ".gz", ".db", ".sqlite", ".bin"
-}
+from agentic_test.core.paths import (
+    ANYWHERE_EXCLUDED_DIRS as ANYWHERE_EXCLUDED_DIRS,
+    BINARY_EXTENSIONS as BINARY_EXTENSIONS,
+    EXCLUDED_DIR_NAMES as EXCLUDED_DIR_NAMES,
+    ROOT_SCOPED_EXCLUDED_DIRS as ROOT_SCOPED_EXCLUDED_DIRS,
+    decode_python_bytes,
+    hash_relative_files,
+    is_excluded_path as is_excluded_path,
+    is_safe_repo_file,
+    read_python_source,
+)
 
 HUNK_HEADER_REGEX = re.compile(
     r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$", re.MULTILINE
 )
 
 
-def is_excluded_path(path: Path) -> bool:
-    """
-    Checks whether a file path falls into an excluded directory or has a binary extension.
-    Excludes .git, virtual environments, caches, and binary files.
-    """
-    for part in path.parts:
-        if part in EXCLUDED_DIR_NAMES or part.endswith(".egg-info"):
-            return True
-    if path.suffix.lower() in BINARY_EXTENSIONS:
-        return True
-    return False
+class ReferenceFileNotFoundError(RepositoryValidationError):
+    """Raised when a file is confirmed absent at the requested Git reference commit."""
+    pass
 
 
 class GitService:
@@ -178,17 +157,48 @@ class GitService:
 
     def get_file_content_at_commit(self, commit_sha: str, rel_path: Path) -> str:
         """
-        Retrieves UTF-8 content of a tracked file at a specific Git commit SHA.
-        FR-01 / FR-02: Reads from git show <commit_sha>:<posix_path> without executing code.
+        Retrieves decoded text content of a tracked file at a specific Git commit SHA.
+        FR-01 / FR-02 / A-18b: Reads raw Git blob bytes without executing code, decoding
+        Python sources strictly via ``decode_python_bytes`` (UTF-8 BOM and PEP 263 aware).
+        Distinguishes confirmed absence at ``commit_sha`` (``ReferenceFileNotFoundError``)
+        from Git, read, or decoding failures (``RepositoryValidationError``).
         """
         repo = self._get_repo()
         posix_path = rel_path.as_posix()
         try:
-            content: str = repo.git.show(f"{commit_sha}:{posix_path}")
-            return content
-        except GitError as exc:
+            commit_obj = repo.commit(commit_sha)
+        except (GitError, BadName, BadObject, ValueError) as exc:
+            raise RepositoryValidationError(
+                f"Failed to resolve commit '{commit_sha}': {exc}"
+            ) from exc
+
+        try:
+            blob = commit_obj.tree / posix_path
+        except KeyError as exc:
+            raise ReferenceFileNotFoundError(
+                f"Failed to retrieve file '{rel_path}' at commit '{commit_sha}': file does not exist at commit."
+            ) from exc
+
+        try:
+            raw: bytes = blob.data_stream.read()
+        except (GitError, OSError, AttributeError) as exc:
             raise RepositoryValidationError(
                 f"Failed to retrieve file '{rel_path}' at commit '{commit_sha}': {exc}"
+            ) from exc
+
+        if rel_path.suffix == ".py":
+            try:
+                return decode_python_bytes(raw)
+            except (UnicodeDecodeError, LookupError, SyntaxError) as exc:
+                raise RepositoryValidationError(
+                    f"Failed to decode Python file '{rel_path}' at commit '{commit_sha}': {exc}"
+                ) from exc
+
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise RepositoryValidationError(
+                f"Failed to decode file '{rel_path}' at commit '{commit_sha}': {exc}"
             ) from exc
 
 
@@ -204,7 +214,7 @@ class GitService:
                 if not item.strip():
                     continue
                 file_rel = Path(item.strip())
-                if not is_excluded_path(file_rel):
+                if not is_excluded_path(file_rel, repo_root=self.repo_path):
                     tracked.append(file_rel)
         except GitError as exc:
             raise RepositoryValidationError(
@@ -230,7 +240,7 @@ class GitService:
                 rel = p.relative_to(self.repo_path)
             except ValueError:
                 continue
-            if is_excluded_path(rel):
+            if is_excluded_path(rel, repo_root=self.repo_path):
                 continue
             if (rel.name.startswith("test_") or rel.name.endswith("_test.py")) and rel not in test_files:
                 test_files.append(rel)
@@ -239,20 +249,23 @@ class GitService:
 
     def compute_source_tree_hash(self) -> str:
         """
-        Computes a deterministic cryptographic SHA-256 hash of all tracked source files.
-        Enforces INV-02 baseline recording.
+        Computes a deterministic cryptographic SHA-256 hash of eligible tracked files
+        and non-ignored eligible untracked files (A-03a, A-19a, A-02c, A-03b).
+        Tracked files are retained even if they match a .gitignore pattern.
         """
-        hasher = hashlib.sha256()
-        for rel_path in self.list_tracked_files():
-            full_path = self.repo_path / rel_path
-            if full_path.is_file():
-                try:
-                    file_bytes = full_path.read_bytes()
-                    file_hash = hashlib.sha256(file_bytes).hexdigest()
-                    hasher.update(f"{rel_path.as_posix()}:{file_hash}\n".encode("utf-8"))
-                except OSError:
-                    continue
-        return hasher.hexdigest()
+        repo = self._get_repo()
+        candidates: Set[Path] = set(self.list_tracked_files())
+        for item in repo.untracked_files:
+            rel_path = Path(item)
+            if not is_excluded_path(rel_path, repo_root=self.repo_path):
+                candidates.add(rel_path)
+
+        eligible = [
+            rel_path
+            for rel_path in candidates
+            if is_safe_repo_file(self.repo_path, rel_path)
+        ]
+        return hash_relative_files(self.repo_path, eligible)
 
     def compute_diff(self, base_commit: Optional[str] = None) -> List[DiffHunk]:
         """
@@ -282,17 +295,36 @@ class GitService:
         untracked = repo.untracked_files
         for item in untracked:
             rel_path = Path(item)
-            if is_excluded_path(rel_path):
+            if is_excluded_path(rel_path, repo_root=self.repo_path):
+                continue
+            if not is_safe_repo_file(self.repo_path, rel_path):
                 continue
             full_path = self.repo_path / rel_path
-            if not full_path.is_file():
-                continue
             # Treat untracked file as an ADDED hunk, ignoring binary files
             try:
                 with full_path.open("rb") as bf:
                     if b"\x00" in bf.read(8192):
                         continue
-                content = full_path.read_text(encoding="utf-8", errors="replace")
+                if rel_path.suffix == ".py":
+                    try:
+                        content = read_python_source(full_path)
+                    except (UnicodeDecodeError, LookupError, SyntaxError):
+                        # Surface unreadable/undecodable Python file as an ADDED hunk so
+                        # AnalysisService records the strict decoding failure explicitly.
+                        diff_hunks.append(
+                            DiffHunk(
+                                file_path=rel_path,
+                                old_start=0,
+                                old_lines=0,
+                                new_start=1,
+                                new_lines=1,
+                                change_type=ChangeType.ADDED,
+                                content="@@ -0,0 +1,1 @@\n",
+                            )
+                        )
+                        continue
+                else:
+                    content = full_path.read_text(encoding="utf-8", errors="replace")
                 lines = content.splitlines(keepends=True)
                 line_count = len(lines) if lines else 1
                 hunk_header = f"@@ -0,0 +1,{line_count} @@"
@@ -339,7 +371,7 @@ class GitService:
             rel_path = Path(new_path_str if new_path_str != "/dev/null" else old_path_str)
 
             # Check exclusion filtering
-            if is_excluded_path(rel_path):
+            if is_excluded_path(rel_path, repo_root=self.repo_path):
                 continue
 
             # Skip binary diff chunks reported by Git
