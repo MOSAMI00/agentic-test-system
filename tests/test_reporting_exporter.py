@@ -57,7 +57,6 @@ def test_export_run_artifacts_success(tmp_path: Path) -> None:
 
     sym = SymbolContract(
         symbol_type=SymbolType.FUNCTION,
-        name="calc_sum",
         qualified_name="math_module.calc_sum",
         file_path=Path("math_module.py"),
         signature="calc_sum(a: int, b: int) -> int",

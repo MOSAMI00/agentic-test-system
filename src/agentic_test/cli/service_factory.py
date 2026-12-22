@@ -15,6 +15,7 @@ import sqlite3
 from agentic_test.analysis.service import AnalysisService
 from agentic_test.core.config import settings
 from agentic_test.core.models import FailureCategory
+from agentic_test.core.protocols.sandbox import SandboxManager
 from agentic_test.diagnosis.llm_classifier import DiagnosisResponseSchema
 from agentic_test.diagnosis.service import DiagnosisService
 from agentic_test.execution.mock_sandbox import MockSandboxManager
@@ -145,7 +146,7 @@ def default_create_workflow_engine(
             )
             openrouter_key = (
                 settings.openrouter_api_key.get_secret_value()
-                if getattr(settings, "openrouter_api_key", None) is not None
+                if settings.openrouter_api_key is not None
                 else (os.environ.get("OPENROUTER_API_KEY") or os.environ.get("AGENTIC_TEST_OPENROUTER_API_KEY"))
             )
 
@@ -198,7 +199,9 @@ def default_create_workflow_engine(
             if diagnosis_service is None:
                 diagnosis_service = DiagnosisService(llm_service=live_llm)
 
-        docker_mgr = getattr(execution_service, "_sandbox_manager", None)
+        docker_mgr: Optional[SandboxManager] = (
+            execution_service._sandbox_manager if execution_service is not None else None
+        )
         if docker_mgr is None and (execution_service is None or validation_pipeline is None):
             from agentic_test.execution.docker_sandbox import is_docker_sdk_available
             if not is_docker_sdk_available():
@@ -224,6 +227,10 @@ def default_create_workflow_engine(
             )
 
         if execution_service is None:
+            if docker_mgr is None:
+                raise ConfigurationError(
+                    "Live Docker sandbox unavailable: DockerSandboxManager was not initialized."
+                )
             execution_service = ExecutionService(
                 sandbox_manager=docker_mgr,
                 source_root=repo_path or Path("."),

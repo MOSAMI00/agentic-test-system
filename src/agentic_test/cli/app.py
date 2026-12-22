@@ -7,7 +7,7 @@ checkpoint recovery, and deterministic exit-code contracts.
 """
 
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional, Union
 import uuid
 
 import typer
@@ -99,7 +99,7 @@ def _execute_new_run(
         branch_name="unknown",
         final_status="INITIALIZED",
     )
-    config_payload = {"offline": offline}
+    config_payload: Dict[str, Union[bool, int]] = {"offline": offline}
     if bootstrap:
         config_payload["bootstrap"] = True
         config_payload["max_targets"] = max_targets

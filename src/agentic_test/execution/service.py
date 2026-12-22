@@ -286,10 +286,7 @@ class ExecutionService:
             pyproject_file = self._source_root / "pyproject.toml"
             if pyproject_file.is_file():
                 try:
-                    try:
-                        import tomllib
-                    except ImportError:
-                        import tomli as tomllib  # type: ignore[no-redef]
+                    import tomllib
                     with open(pyproject_file, "rb") as f:
                         data = tomllib.load(f)
                     custom_paths = data.get("tool", {}).get("pytest", {}).get("ini_options", {}).get("pythonpath", [])
