@@ -97,17 +97,19 @@ def is_excluded_path(path: Path, repo_root: Optional[Path] = None) -> bool:
     return False
 
 
-def is_safe_repo_file(repo_root: Path, candidate_path: Path) -> bool:
+def is_confined_repo_path(repo_root: Path, candidate_path: Path) -> bool:
     """
-    Host-side repository-read confinement guard (A-19a, Option A).
+    Host-side repository-path confinement guard (A-19a Option A, WP-11.1).
 
     Rejects:
     - paths containing parent traversals (``..``),
     - absolute paths outside ``repo_root`` (or ``repo_root.resolve()``),
     - symbolic links at ANY path component below ``repo_root`` (including
-      intra-repository symlinks whose targets stay inside the repository),
-    - paths resolving outside ``repo_root.resolve()``, and
-    - non-regular / missing targets.
+      intra-repository symlinks and dangling symlinks), and
+    - paths resolving outside ``repo_root.resolve()``.
+
+    Does NOT require the terminal path to exist on disk, allowing callers to
+    distinguish unstaged deletions from security boundary violations.
     """
     try:
         repo_root_resolved = repo_root.resolve()
@@ -145,10 +147,24 @@ def is_safe_repo_file(repo_root: Path, candidate_path: Path) -> bool:
     except OSError:
         return False
 
-    if not resolved.is_relative_to(repo_root_resolved):
+    return resolved.is_relative_to(repo_root_resolved)
+
+
+def is_safe_repo_file(repo_root: Path, candidate_path: Path) -> bool:
+    """
+    Host-side repository-read confinement guard (A-19a, Option A).
+
+    Enforces ``is_confined_repo_path`` AND requires the terminal target to be an
+    existing regular file.
+    """
+    if not is_confined_repo_path(repo_root, candidate_path):
         return False
 
-    return resolved.is_file()
+    target = candidate_path if candidate_path.is_absolute() else (repo_root / candidate_path)
+    try:
+        return target.resolve().is_file()
+    except OSError:
+        return False
 
 
 def hash_relative_files(root: Path, rel_paths: Iterable[Path]) -> str:

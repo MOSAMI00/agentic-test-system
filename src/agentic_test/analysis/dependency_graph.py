@@ -18,6 +18,7 @@ from agentic_test.analysis.ast_analyzer import (
     _derive_module_name,
     _is_type_checking_guard,
     _iter_scoped_statements,
+    _property_accessor_suffix,
     normalize_repo_rel_posix,
 )
 from agentic_test.core.models import SymbolContract
@@ -95,6 +96,68 @@ def _is_dynamic_call(node: ast.Call) -> bool:
     )
 
 
+def _iter_scoped_body_nodes(
+    stmts: Sequence[ast.stmt],
+    stop_at_classes: bool = False,
+    stop_at_functions: bool = False,
+) -> List[ast.AST]:
+    """
+    Scope-bounded AST traversal helper (WP-11.8):
+    - Halts descent into child ClassDef/FunctionDef/AsyncFunctionDef according to flags.
+    - Respects `if TYPE_CHECKING:` guards (skips body, visits else branch).
+    """
+    collected: List[ast.AST] = []
+
+    def _visit(node: ast.AST) -> None:
+        if isinstance(node, ast.ClassDef):
+            if stop_at_classes:
+                return
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if stop_at_functions:
+                return
+        if isinstance(node, ast.If) and _is_type_checking_guard(node.test):
+            for s in node.orelse:
+                _visit(s)
+            return
+        collected.append(node)
+        for child in ast.iter_child_nodes(node):
+            _visit(child)
+
+    for stmt in stmts:
+        _visit(stmt)
+    return collected
+
+
+def _extract_annotated_class_name(ann: Optional[ast.AST]) -> Optional[List[str]]:
+    """Extracts a dotted class reference from a simple annotation or Optional[T] / T | None."""
+    if ann is None:
+        return None
+    chain = _extract_attr_chain(ann)
+    if chain is not None:
+        return chain
+    # Handle Optional[MyService] / Union[MyService, None]
+    if isinstance(ann, ast.Subscript):
+        base_chain = _extract_attr_chain(ann.value)
+        if base_chain and base_chain[-1] in ("Optional", "Union"):
+            elts = ann.slice.elts if isinstance(ann.slice, ast.Tuple) else [ann.slice]
+            non_none = [
+                e for e in elts
+                if not (isinstance(e, ast.Constant) and e.value is None)
+            ]
+            if len(non_none) == 1:
+                return _extract_annotated_class_name(non_none[0])
+    # Handle PEP 604 MyService | None
+    if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
+        sides = [ann.left, ann.right]
+        non_none = [
+            s for s in sides
+            if not (isinstance(s, ast.Constant) and s.value is None)
+        ]
+        if len(non_none) == 1:
+            return _extract_annotated_class_name(non_none[0])
+    return None
+
+
 class StaticDependencyGraph:
     """
     Ephemeral, purely static internal dependency graph over parsed repository symbols.
@@ -102,6 +165,9 @@ class StaticDependencyGraph:
     Supports:
     - A-12a: Forward collaborator extraction populating SymbolContract.dependencies.
     - A-12b: Bounded reverse-dependency propagation (resolve_upstream_impact).
+    - WP-11.7: Reverse-only edges for deleted symbols/modules.
+    - WP-11.8: Property accessor AST disambiguation, scope-bounded visitor, D-05 cap priority.
+    - WP-11.9a: Lightweight OOP receiver type tracking for method calls.
     """
 
     def __init__(
@@ -110,10 +176,14 @@ class StaticDependencyGraph:
         file_contents: Mapping[str, str],
         repo_path: Path,
         source_roots: Tuple[Path, ...] = (),
+        deleted_symbols: Sequence[SymbolContract] = (),
     ) -> None:
         self._repo_path = repo_path
         self._source_roots = source_roots
         self._symbols_by_qualname: Dict[str, SymbolContract] = {}
+        self._deleted_qualnames: Set[str] = set()
+        self._known_internal_modules: Set[str] = set()
+        self._deleted_top_level_by_module: Dict[str, Dict[str, str]] = defaultdict(dict)
         self._symbols_by_module: Dict[str, Dict[str, SymbolContract]] = defaultdict(dict)
         self._top_level_by_module: Dict[str, Dict[str, SymbolContract]] = defaultdict(dict)
         self._module_by_file: Dict[str, str] = {}
@@ -128,7 +198,7 @@ class StaticDependencyGraph:
         self._symbol_nodes: Dict[str, ast.AST] = {}
         self._enclosing_class_by_method: Dict[str, str] = {}
 
-        self._index_modules_and_symbols(all_symbols, file_contents)
+        self._index_modules_and_symbols(all_symbols, file_contents, deleted_symbols)
         self._index_reexports()
         self._build_edges()
 
@@ -136,6 +206,7 @@ class StaticDependencyGraph:
         self,
         all_symbols: Sequence[SymbolContract],
         file_contents: Mapping[str, str],
+        deleted_symbols: Sequence[SymbolContract] = (),
     ) -> None:
         for rel_norm, content in sorted(file_contents.items()):
             rel_path = Path(rel_norm)
@@ -148,6 +219,7 @@ class StaticDependencyGraph:
             )
             self._module_by_file[rel_norm] = module_name
             self._file_by_module[module_name] = rel_norm
+            self._known_internal_modules.add(module_name)
             if rel_path.name == "__init__.py":
                 self._is_package_module.add(module_name)
             try:
@@ -166,12 +238,30 @@ class StaticDependencyGraph:
                     self._repo_path,
                     source_roots=self._source_roots,
                 )
+            self._known_internal_modules.add(sym_module_name)
             self._symbols_by_module[sym_module_name][sym.qualified_name] = sym
             prefix = f"{sym_module_name}."
             if sym.qualified_name.startswith(prefix):
                 local_path = sym.qualified_name[len(prefix):]
                 if "." not in local_path:
                     self._top_level_by_module[sym_module_name][local_path] = sym
+
+        # WP-11.7: Index deleted symbols and their modules for reverse-only edges
+        for sym in deleted_symbols:
+            if sym.qualified_name in self._symbols_by_qualname:
+                continue
+            self._deleted_qualnames.add(sym.qualified_name)
+            del_module_name = _derive_module_name(
+                sym.file_path,
+                self._repo_path,
+                source_roots=self._source_roots,
+            )
+            self._known_internal_modules.add(del_module_name)
+            prefix = f"{del_module_name}."
+            if sym.qualified_name.startswith(prefix):
+                local_path = sym.qualified_name[len(prefix):]
+                if "." not in local_path:
+                    self._deleted_top_level_by_module[del_module_name][local_path] = sym.qualified_name
 
         for module_name, tree in self._trees_by_module.items():
             self._index_ast_nodes(tree.body, module_name, enclosing_class=None)
@@ -188,7 +278,10 @@ class StaticDependencyGraph:
                 self._symbol_nodes[qn] = stmt
                 self._index_ast_nodes(stmt.body, qn, enclosing_class=qn)
             elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                qn = f"{scope_qualname}.{stmt.name}"
+                base_qn = f"{scope_qualname}.{stmt.name}"
+                # WP-11.8: Keep @property, .setter, and .deleter AST nodes distinct
+                accessor = _property_accessor_suffix(stmt) if enclosing_class is not None else None
+                qn = f"{base_qn}.{accessor}" if accessor else base_qn
                 # Keep concrete definition if an @overload stub appeared earlier
                 is_overload = any(
                     isinstance(d, (ast.Name, ast.Attribute))
@@ -265,9 +358,13 @@ class StaticDependencyGraph:
         visited.add(key)
 
         direct_qn = f"{module_name}.{name}"
-        if direct_qn in self._symbols_by_qualname:
+        if direct_qn in self._symbols_by_qualname or direct_qn in self._deleted_qualnames:
             return direct_qn
-        if direct_qn in self._trees_by_module or direct_qn in self._file_by_module:
+        if (
+            direct_qn in self._trees_by_module
+            or direct_qn in self._file_by_module
+            or direct_qn in self._known_internal_modules
+        ):
             return direct_qn
 
         reexport = self._module_reexports.get(module_name, {}).get(name)
@@ -304,13 +401,21 @@ class StaticDependencyGraph:
             if isinstance(stmt, ast.Import):
                 for alias in stmt.names:
                     self._module_imports[module_name].add(alias.name)
-                    if alias.name in self._file_by_module or alias.name in self._trees_by_module:
+                    if (
+                        alias.name in self._file_by_module
+                        or alias.name in self._trees_by_module
+                        or alias.name in self._known_internal_modules
+                    ):
                         if alias.asname:
                             module_bindings[alias.asname] = alias.name
                         else:
                             root = alias.name.split(".")[0]
                             module_bindings[alias.name] = alias.name
-                            if root in self._file_by_module or root in self._trees_by_module:
+                            if (
+                                root in self._file_by_module
+                                or root in self._trees_by_module
+                                or root in self._known_internal_modules
+                            ):
                                 module_bindings[root] = root
             elif isinstance(stmt, ast.ImportFrom):
                 target_mod = self._resolve_import_from_module(
@@ -323,13 +428,15 @@ class StaticDependencyGraph:
                     if alias.name == "*":
                         for local_name, sym in self._top_level_by_module.get(target_mod, {}).items():
                             symbol_bindings[local_name] = sym.qualified_name
+                        for local_name, del_qn in self._deleted_top_level_by_module.get(target_mod, {}).items():
+                            symbol_bindings.setdefault(local_name, del_qn)
                         continue
                     bound = alias.asname or alias.name
                     self._module_imports[module_name].add(f"{target_mod}.{alias.name}")
                     resolved = self._resolve_symbol_in_module(target_mod, alias.name)
                     if resolved is None:
                         continue
-                    if resolved in self._symbols_by_qualname:
+                    if resolved in self._symbols_by_qualname or resolved in self._deleted_qualnames:
                         symbol_bindings[bound] = resolved
                     else:
                         module_bindings[bound] = resolved
@@ -374,10 +481,12 @@ class StaticDependencyGraph:
             for target_qn in targets:
                 if target_qn == qn:
                     continue
-                if target_qn not in self._symbols_by_qualname:
-                    continue
-                self._forward_edges[qn].add(target_qn)
-                self._reverse_edges[target_qn].add(qn)
+                if target_qn in self._symbols_by_qualname:
+                    self._forward_edges[qn].add(target_qn)
+                    self._reverse_edges[target_qn].add(qn)
+                elif target_qn in self._deleted_qualnames:
+                    # WP-11.7: Reverse-only edge so dead targets never pollute forward dependencies
+                    self._reverse_edges[target_qn].add(qn)
 
     def _extract_symbol_targets(
         self,
@@ -388,22 +497,42 @@ class StaticDependencyGraph:
         mod_bindings: Mapping[str, str],
     ) -> Set[str]:
         targets: Set[str] = set()
+        # WP-11.9a: Lightweight per-symbol receiver type bindings (var / self.<attr> -> internal class qualname)
+        local_var_types: Dict[str, str] = {}
+        self_attr_types: Dict[str, str] = {}
+
+        def _is_known_symbol(cand: str) -> bool:
+            return cand in self._symbols_by_qualname or cand in self._deleted_qualnames
 
         def _resolve_chain(parts: List[str]) -> Optional[str]:
             if not parts:
                 return None
+            # WP-11.9a: self.<attr>.<method> using constructor-initialized self attribute types
+            if parts[0] == "self" and len(parts) >= 3 and parts[1] in self_attr_types:
+                cls_qn = self_attr_types[parts[1]]
+                method_qn = f"{cls_qn}.{parts[2]}"
+                if _is_known_symbol(method_qn):
+                    return method_qn
+                return cls_qn
             # Intra-class self.<attr> resolution
             if parts[0] == "self" and len(parts) >= 2 and enclosing_class is not None:
                 cand = f"{enclosing_class}.{parts[1]}"
-                if cand in self._symbols_by_qualname:
+                if _is_known_symbol(cand):
                     return cand
                 return None
+            # WP-11.9a: local variable / parameter receiver resolution (x.method())
+            if parts[0] in local_var_types and len(parts) >= 2:
+                cls_qn = local_var_types[parts[0]]
+                method_qn = f"{cls_qn}.{parts[1]}"
+                if _is_known_symbol(method_qn):
+                    return method_qn
+                return cls_qn
             # Bound internal symbol (possibly followed by attribute e.g. Cls.method)
             if parts[0] in sym_bindings:
                 base_qn = sym_bindings[parts[0]]
                 if len(parts) >= 2:
                     sub_qn = f"{base_qn}.{parts[1]}"
-                    if sub_qn in self._symbols_by_qualname:
+                    if _is_known_symbol(sub_qn):
                         return sub_qn
                 return base_qn
             # Bound internal module (possibly dotted alias like pkg.mod.sym)
@@ -414,21 +543,49 @@ class StaticDependencyGraph:
                     rest = parts[prefix_len:]
                     if rest:
                         first = self._resolve_symbol_in_module(resolved_mod, rest[0])
-                        if first is not None and first in self._symbols_by_qualname:
+                        if first is not None and _is_known_symbol(first):
                             if len(rest) >= 2:
                                 nested = f"{first}.{rest[1]}"
-                                if nested in self._symbols_by_qualname:
+                                if _is_known_symbol(nested):
                                     return nested
                             return first
             return None
 
-        # Intra-class constructor visibility: methods see enclosing class __init__ (WP-06 A-05a)
+        # Pre-seed self_attr_types from enclosing class __init__ (WP-11.9a)
         if enclosing_class is not None:
             init_qn = f"{enclosing_class}.__init__"
             if init_qn != self_qualname and init_qn in self._symbols_by_qualname:
                 targets.add(init_qn)
+            init_node = self._symbol_nodes.get(init_qn)
+            if isinstance(init_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                init_body_nodes = _iter_scoped_body_nodes(init_node.body, stop_at_classes=True)
+                for bnode in init_body_nodes:
+                    if isinstance(bnode, ast.Assign) and isinstance(bnode.value, ast.Call):
+                        call_chain = _extract_attr_chain(bnode.value.func)
+                        cls_target = _resolve_chain(call_chain) if call_chain else None
+                        if cls_target and cls_target in self._symbols_by_qualname:
+                            for tgt in bnode.targets:
+                                if (
+                                    isinstance(tgt, ast.Attribute)
+                                    and isinstance(tgt.value, ast.Name)
+                                    and tgt.value.id == "self"
+                                ):
+                                    self_attr_types[tgt.attr] = cls_target
+                    elif isinstance(bnode, ast.AnnAssign):
+                        if (
+                            isinstance(bnode.target, ast.Attribute)
+                            and isinstance(bnode.target.value, ast.Name)
+                            and bnode.target.value.id == "self"
+                        ):
+                            ann_chain = _extract_annotated_class_name(bnode.annotation)
+                            cls_target = _resolve_chain(ann_chain) if ann_chain else None
+                            if not cls_target and isinstance(bnode.value, ast.Call):
+                                call_chain = _extract_attr_chain(bnode.value.func)
+                                cls_target = _resolve_chain(call_chain) if call_chain else None
+                            if cls_target and cls_target in self._symbols_by_qualname:
+                                self_attr_types[bnode.target.attr] = cls_target
 
-        # Class base classes
+        # Class base classes, decorators, and class-level expressions (WP-11.8: stop at child defs/classes)
         if isinstance(node, ast.ClassDef):
             for base in node.bases:
                 chain = _extract_attr_chain(base)
@@ -436,6 +593,23 @@ class StaticDependencyGraph:
                     resolved = _resolve_chain(chain)
                     if resolved is not None:
                         targets.add(resolved)
+            for dec in node.decorator_list:
+                for sub in ast.walk(dec):
+                    if isinstance(sub, ast.Call) and not _is_dynamic_call(sub):
+                        chain = _extract_attr_chain(sub.func)
+                        resolved = _resolve_chain(chain) if chain else None
+                        if resolved is not None:
+                            targets.add(resolved)
+            class_body_nodes = _iter_scoped_body_nodes(
+                node.body, stop_at_classes=True, stop_at_functions=True
+            )
+            for sub in class_body_nodes:
+                if isinstance(sub, ast.Call) and not _is_dynamic_call(sub):
+                    chain = _extract_attr_chain(sub.func)
+                    resolved = _resolve_chain(chain) if chain else None
+                    if resolved is not None:
+                        targets.add(resolved)
+            return targets
 
         # Parameter and return type annotations (on functions/methods)
         def _scan_annotation(ann: Optional[ast.AST]) -> None:
@@ -461,23 +635,63 @@ class StaticDependencyGraph:
                 all_args.append(node.args.kwarg)
             for arg in all_args:
                 _scan_annotation(arg.annotation)
+                # WP-11.9a: bind parameter name to annotated internal class
+                ann_chain = _extract_annotated_class_name(arg.annotation)
+                if ann_chain is not None:
+                    resolved_cls = _resolve_chain(ann_chain)
+                    if resolved_cls is not None and resolved_cls in self._symbols_by_qualname:
+                        local_var_types[arg.arg] = resolved_cls
             _scan_annotation(node.returns)
 
-        # Calls inside the symbol body (skipping nested class definitions to avoid leaking scopes)
-        for sub in ast.walk(node):
-            if isinstance(sub, ast.Call):
-                if _is_dynamic_call(sub):
-                    continue
-                chain = _extract_attr_chain(sub.func)
-                if chain is not None:
-                    resolved = _resolve_chain(chain)
-                    if resolved is not None:
-                        targets.add(resolved)
-            elif isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name) and sub.value.id == "self":
-                if enclosing_class is not None:
-                    cand = f"{enclosing_class}.{sub.attr}"
-                    if cand in self._symbols_by_qualname:
-                        targets.add(cand)
+            # WP-11.8: Traverse function body (including nested closures/lambdas)
+            # while stopping at nested ClassDef boundaries so `self` never leaks across classes.
+            body_nodes = _iter_scoped_body_nodes(node.body, stop_at_classes=True)
+
+            # WP-11.9a: Collect direct local constructor/annotated assignments
+            for sub in body_nodes:
+                if isinstance(sub, ast.Assign) and isinstance(sub.value, ast.Call):
+                    call_chain = _extract_attr_chain(sub.value.func)
+                    cls_target = _resolve_chain(call_chain) if call_chain else None
+                    if cls_target and cls_target in self._symbols_by_qualname:
+                        for tgt in sub.targets:
+                            if isinstance(tgt, ast.Name):
+                                local_var_types[tgt.id] = cls_target
+                            elif (
+                                isinstance(tgt, ast.Attribute)
+                                and isinstance(tgt.value, ast.Name)
+                                and tgt.value.id == "self"
+                            ):
+                                self_attr_types[tgt.attr] = cls_target
+                elif isinstance(sub, ast.AnnAssign):
+                    ann_chain = _extract_annotated_class_name(sub.annotation)
+                    cls_target = _resolve_chain(ann_chain) if ann_chain else None
+                    if not cls_target and isinstance(sub.value, ast.Call):
+                        call_chain = _extract_attr_chain(sub.value.func)
+                        cls_target = _resolve_chain(call_chain) if call_chain else None
+                    if cls_target and cls_target in self._symbols_by_qualname:
+                        if isinstance(sub.target, ast.Name):
+                            local_var_types[sub.target.id] = cls_target
+                        elif (
+                            isinstance(sub.target, ast.Attribute)
+                            and isinstance(sub.target.value, ast.Name)
+                            and sub.target.value.id == "self"
+                        ):
+                            self_attr_types[sub.target.attr] = cls_target
+
+            for sub in body_nodes:
+                if isinstance(sub, ast.Call):
+                    if _is_dynamic_call(sub):
+                        continue
+                    chain = _extract_attr_chain(sub.func)
+                    if chain is not None:
+                        resolved = _resolve_chain(chain)
+                        if resolved is not None:
+                            targets.add(resolved)
+                elif isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name) and sub.value.id == "self":
+                    if enclosing_class is not None:
+                        cand = f"{enclosing_class}.{sub.attr}"
+                        if _is_known_symbol(cand):
+                            targets.add(cand)
 
         return targets
 
@@ -538,16 +752,16 @@ class StaticDependencyGraph:
             s.qualified_name for s in affected_symbols
         } | {s.qualified_name for s in deleted_symbols}
 
-        indirect_candidates: Set[str] = set()
+        tier1_public_callers: Set[str] = set()
+        tier2_rename_importers: Set[str] = set()
 
-        # 1. Direct 1-hop upstream callers + bounded private-helper lifting
+        # 1. Direct 1-hop public callers + bounded private-helper lifting (max_private_hops=2).
+        # WP-11.8 (D-05): traverse intermediate _private helpers without emitting them into output.
         for direct_qn in sorted(direct_qualnames):
-            # 1-hop callers
             for caller_qn in self._reverse_edges.get(direct_qn, set()):
-                if caller_qn not in direct_qualnames:
-                    indirect_candidates.add(caller_qn)
+                if caller_qn not in direct_qualnames and not _is_private_name(caller_qn):
+                    tier1_public_callers.add(caller_qn)
 
-            # Lift _private helpers up to max_private_hops to nearest public callers
             if _is_private_name(direct_qn) and max_private_hops > 0:
                 visited: Set[str] = {direct_qn}
                 queue: deque[Tuple[str, int]] = deque([(direct_qn, 0)])
@@ -559,13 +773,30 @@ class StaticDependencyGraph:
                         if caller_qn in visited:
                             continue
                         visited.add(caller_qn)
-                        if caller_qn not in direct_qualnames:
-                            indirect_candidates.add(caller_qn)
-                        # Continue expanding only through private helpers
                         if _is_private_name(caller_qn):
                             queue.append((caller_qn, depth + 1))
+                        elif caller_qn not in direct_qualnames:
+                            tier1_public_callers.add(caller_qn)
+            else:
+                # Also lift through 1-hop private callers of a public symbol? Keep 2-hop bound for private helpers.
+                for caller_qn in sorted(self._reverse_edges.get(direct_qn, set())):
+                    if _is_private_name(caller_qn):
+                        visited_p: Set[str] = {direct_qn, caller_qn}
+                        queue_p: deque[Tuple[str, int]] = deque([(caller_qn, 1)])
+                        while queue_p:
+                            cur_p, depth_p = queue_p.popleft()
+                            if depth_p >= max_private_hops:
+                                continue
+                            for up_qn in sorted(self._reverse_edges.get(cur_p, set())):
+                                if up_qn in visited_p:
+                                    continue
+                                visited_p.add(up_qn)
+                                if _is_private_name(up_qn):
+                                    queue_p.append((up_qn, depth_p + 1))
+                                elif up_qn not in direct_qualnames:
+                                    tier1_public_callers.add(up_qn)
 
-        # 2. Old-module importers from git mv (A-02a / PS-08)
+        # 2. Old-module importers from git mv (A-02a / PS-08) -> Tier 2
         for old_mod in renamed_old_modules:
             if not old_mod:
                 continue
@@ -573,12 +804,18 @@ class StaticDependencyGraph:
             for imported_mod, importer_syms in self._module_importers.items():
                 if imported_mod == old_mod or imported_mod.startswith(prefix):
                     for sym_qn in importer_syms:
-                        if sym_qn not in direct_qualnames:
-                            indirect_candidates.add(sym_qn)
+                        if (
+                            sym_qn not in direct_qualnames
+                            and sym_qn not in tier1_public_callers
+                            and not _is_private_name(sym_qn)
+                        ):
+                            tier2_rename_importers.add(sym_qn)
 
-        # Return sorted, deterministically capped SymbolContract objects
+        ordered_candidates = sorted(tier1_public_callers) + sorted(tier2_rename_importers)
+
+        # Return deterministically prioritized, capped SymbolContract objects
         result: List[SymbolContract] = []
-        for qn in sorted(indirect_candidates):
+        for qn in ordered_candidates:
             if len(result) >= max_upstream_dependents:
                 break
             sym = self._symbols_by_qualname.get(qn)

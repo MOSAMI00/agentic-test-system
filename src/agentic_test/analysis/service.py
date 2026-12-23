@@ -19,6 +19,7 @@ from agentic_test.analysis.ast_analyzer import (
 from agentic_test.analysis.dependency_graph import StaticDependencyGraph
 from agentic_test.analysis.discovery import TestDiscovery
 from agentic_test.analysis.git_service import GitService, ReferenceFileNotFoundError
+import re
 from agentic_test.core.models import (
     ChangeType,
     ContractChange,
@@ -26,8 +27,9 @@ from agentic_test.core.models import (
     RepositorySnapshot,
     RepositoryValidationError,
     SymbolContract,
+    SymbolType,
 )
-from agentic_test.core.paths import is_safe_repo_file, read_python_source
+from agentic_test.core.paths import is_confined_repo_path, read_python_source
 from agentic_test.core.protocols.analyzer import CodeAnalyzer, SyntaxParsingError
 from agentic_test.core.topology import discover_project_layout
 
@@ -112,13 +114,14 @@ class AnalysisService:
         )
         analyzable_files_norm = {normalize_repo_rel_posix(f, repo_path) for f in analyzable_files}
 
-        # Traverse analyzable Python files with A-19a confinement and A-18b strict decoding
+        # Traverse analyzable Python files with WP-11.1 split confinement/existence check
         for rel_path in analyzable_files:
             if rel_path.suffix != ".py":
                 continue
 
             rel_norm = normalize_repo_rel_posix(rel_path, repo_path)
-            if not is_safe_repo_file(repo_path, rel_path):
+            abs_path = repo_path / rel_path
+            if not is_confined_repo_path(repo_path, rel_path):
                 label = "conftest.py" if rel_path.name == "conftest.py" else "file"
                 syntax_errors.append(
                     f"{rel_path}: Refused to read {label} outside permitted repository boundary."
@@ -127,8 +130,19 @@ class AnalysisService:
                 if rel_norm in diff_files_norm:
                     has_diff_syntax_error = True
                 continue
-
-            abs_path = repo_path / rel_path
+            if not abs_path.exists():
+                # WP-11.1: Unstaged deletion or staged-add-then-delete; skip cleanly so
+                # deleted_symbols reconciliation runs naturally.
+                continue
+            if not abs_path.is_file():
+                label = "conftest.py" if rel_path.name == "conftest.py" else "file"
+                syntax_errors.append(
+                    f"{rel_path}: Refused to read {label} outside permitted repository boundary."
+                )
+                failed_current_files.add(rel_norm)
+                if rel_norm in diff_files_norm:
+                    has_diff_syntax_error = True
+                continue
             try:
                 content = read_python_source(abs_path)
             except (OSError, UnicodeDecodeError, LookupError, SyntaxError) as err:
@@ -173,9 +187,18 @@ class AnalysisService:
         )
         for rel_path in test_files_to_check:
             rel_norm = normalize_repo_rel_posix(rel_path, repo_path)
-            if rel_path.name == "conftest.py":
-                conftest_files.append(rel_path)
-            if not is_safe_repo_file(repo_path, rel_path):
+            abs_path = repo_path / rel_path
+            if not is_confined_repo_path(repo_path, rel_path):
+                syntax_errors.append(
+                    f"{rel_path}: Refused to read test file outside permitted repository boundary."
+                )
+                if rel_norm in diff_files_norm:
+                    has_diff_syntax_error = True
+                continue
+            if not abs_path.exists():
+                # WP-11.1: Unstaged deletion of test/conftest/support file; skip cleanly.
+                continue
+            if not abs_path.is_file():
                 syntax_errors.append(
                     f"{rel_path}: Refused to read test file outside permitted repository boundary."
                 )
@@ -183,7 +206,6 @@ class AnalysisService:
                     has_diff_syntax_error = True
                 continue
 
-            abs_path = repo_path / rel_path
             try:
                 test_content = read_python_source(abs_path)
             except (OSError, UnicodeDecodeError, LookupError, SyntaxError) as err:
@@ -195,6 +217,9 @@ class AnalysisService:
             try:
                 parsed_tree = ast.parse(test_content, filename=str(rel_path))
                 parsed_test_asts[rel_norm] = parsed_tree
+                # WP-11.10: Add conftest.py to scan list ONLY after successful parse.
+                if rel_path.name == "conftest.py":
+                    conftest_files.append(rel_path)
             except SyntaxError as err:
                 syntax_errors.append(f"{rel_path}: Syntax error parsing {rel_path}: {err}")
                 if rel_norm in diff_files_norm:
@@ -202,6 +227,32 @@ class AnalysisService:
 
         # Intersect parsed symbols with diff hunks
         affected_symbols = analyzer.resolve_affected_symbols(all_symbols, diff_hunks)
+
+        # WP-11.3: When a .py file moves from non-target/excluded scope into application scope,
+        # promote ALL extracted symbols of the destination file to affected_symbols regardless
+        # of rename similarity percentage.
+        promoted_dest_norms: Set[str] = set()
+        for hunk in diff_hunks:
+            if hunk.file_path.suffix != ".py":
+                continue
+            if hunk.change_type == ChangeType.RENAMED and hunk.old_file_path is not None:
+                if (
+                    self._is_non_target_file(hunk.old_file_path, existing_test_set, project_layout, repo_path)
+                    and not self._is_non_target_file(hunk.file_path, existing_test_set, project_layout, repo_path)
+                ):
+                    promoted_dest_norms.add(normalize_repo_rel_posix(hunk.file_path, repo_path))
+            elif hunk.change_type == ChangeType.ADDED and hunk.old_file_path is not None:
+                if not self._is_non_target_file(hunk.file_path, existing_test_set, project_layout, repo_path):
+                    promoted_dest_norms.add(normalize_repo_rel_posix(hunk.file_path, repo_path))
+        if promoted_dest_norms:
+            already_affected = {s.qualified_name for s in affected_symbols}
+            for sym in all_symbols:
+                if (
+                    sym.qualified_name not in already_affected
+                    and normalize_repo_rel_posix(sym.file_path, repo_path) in promoted_dest_norms
+                ):
+                    affected_symbols.append(sym.model_copy(update={"is_affected": True}))
+                    already_affected.add(sym.qualified_name)
 
         # Baseline AST reconciliation for deleted and renamed callable symbols (Decision B / A-07a / A-02a)
         # Apply the exact same test file exclusion policy so modified/deleted/renamed tests
@@ -214,10 +265,17 @@ class AnalysisService:
         for hunk in diff_hunks:
             if hunk.change_type == ChangeType.RENAMED:
                 lookup_path = hunk.old_file_path if hunk.old_file_path is not None else hunk.file_path
-                if (
-                    not self._is_non_target_file(lookup_path, existing_test_set, project_layout, repo_path)
-                    and not self._is_non_target_file(hunk.file_path, existing_test_set, project_layout, repo_path)
-                    and normalize_repo_rel_posix(hunk.file_path, repo_path) not in failed_current_files
+                lookup_is_app = not self._is_non_target_file(
+                    lookup_path, existing_test_set, project_layout, repo_path
+                )
+                target_is_app = not self._is_non_target_file(
+                    hunk.file_path, existing_test_set, project_layout, repo_path
+                )
+                # WP-11.3: reconcile when the old path was an application target, even if moved
+                # into a non-target directory (e.g. docs/mod.py).
+                if lookup_is_app and (
+                    not target_is_app
+                    or normalize_repo_rel_posix(hunk.file_path, repo_path) not in failed_current_files
                 ):
                     reconciliation_targets.add((lookup_path, hunk.file_path))
             elif (
@@ -327,37 +385,59 @@ class AnalysisService:
                         )
                     )
 
-        # A-16b: Collect eligible current repository-relative test files impacted by the diff.
-        # Includes non-deleted modified/added/renamed tests (current path only) and eligible tests
-        # within the subtree of any changed non-deleted conftest.py or test-support module.
+        # A-16b / WP-11.3: Collect eligible current repository-relative test files impacted by the diff.
+        # Deleted test files themselves stay excluded, but deleting or moving a conftest.py or
+        # test-support file schedules surviving tests in the affected old and/or new subtrees.
         existing_test_norm_map: Dict[str, Path] = {
             normalize_repo_rel_posix(t, repo_path): Path(normalize_repo_rel_posix(t, repo_path))
             for t in existing_test_files
         }
         modified_tests_set: Set[Path] = set()
+
+        def _add_surviving_tests_under(rel_norm_path: str) -> None:
+            parent_dir = posixpath.dirname(rel_norm_path)
+            for t_norm, t_rel in existing_test_norm_map.items():
+                if not parent_dir or parent_dir == ".":
+                    modified_tests_set.add(t_rel)
+                elif self._is_under_dir(t_norm, parent_dir):
+                    modified_tests_set.add(t_rel)
+
         for hunk in diff_hunks:
-            if hunk.change_type == ChangeType.DELETED or hunk.file_path.suffix != ".py":
+            if hunk.file_path.suffix != ".py":
                 continue
             h_norm = normalize_repo_rel_posix(hunk.file_path, repo_path)
+            if hunk.change_type == ChangeType.DELETED:
+                if (
+                    h_norm not in existing_test_norm_map
+                    and self._is_test_or_support_file(hunk.file_path, existing_test_set, project_layout, repo_path)
+                    and not (hunk.file_path.name.startswith("test_") or hunk.file_path.name.endswith("_test.py"))
+                ):
+                    _add_surviving_tests_under(h_norm)
+                continue
             if h_norm in existing_test_norm_map:
                 modified_tests_set.add(existing_test_norm_map[h_norm])
             elif self._is_test_or_support_file(hunk.file_path, existing_test_set, project_layout, repo_path):
-                parent_dir = posixpath.dirname(h_norm)
-                for t_norm, t_rel in existing_test_norm_map.items():
-                    if not parent_dir or parent_dir == ".":
-                        modified_tests_set.add(t_rel)
-                    elif self._is_under_dir(t_norm, parent_dir):
-                        modified_tests_set.add(t_rel)
+                _add_surviving_tests_under(h_norm)
+            if hunk.change_type == ChangeType.RENAMED and hunk.old_file_path is not None and hunk.old_file_path.suffix == ".py":
+                if (
+                    self._is_test_or_support_file(hunk.old_file_path, existing_test_set, project_layout, repo_path)
+                    and not (
+                        hunk.old_file_path.name.startswith("test_")
+                        or hunk.old_file_path.name.endswith("_test.py")
+                    )
+                ):
+                    _add_surviving_tests_under(normalize_repo_rel_posix(hunk.old_file_path, repo_path))
         modified_test_files = tuple(sorted(modified_tests_set, key=lambda p: p.as_posix()))
 
-        # A-12a / A-12b: Build ephemeral static internal dependency graph without code execution
-        # or extra file/Git reads. Populate SymbolContract.dependencies (keeping all_symbols
-        # intact per Option C1) and compute bounded upstream indirect_affected_symbols (Option B1).
+        # A-12a / A-12b / WP-11.7: Build ephemeral static internal dependency graph without code
+        # execution or extra file/Git reads. Populate SymbolContract.dependencies (keeping
+        # all_symbols intact per Option C1) and compute bounded upstream indirect_affected_symbols.
         dep_graph = StaticDependencyGraph(
             all_symbols=all_symbols,
             file_contents=file_contents,
             repo_path=repo_path,
             source_roots=project_layout.source_roots,
+            deleted_symbols=deleted_symbols,
         )
         all_symbols = dep_graph.populate_symbol_dependencies(all_symbols)
         affected_symbols = dep_graph.populate_symbol_dependencies(affected_symbols)
@@ -381,16 +461,26 @@ class AnalysisService:
             renamed_old_modules=renamed_old_modules,
         )
 
-        # A-11b: Reuse A-18a parsed ASTs to statically extract conftest fixtures & mocking conventions.
+        # A-11b / WP-11.9b / WP-11.10: Reuse ONLY successfully parsed, confined ASTs in
+        # parsed_test_asts so malformed or boundary-rejected test/conftest files are never re-read.
         test_discovery = (
             self._test_discovery
             if self._test_discovery is not None
             else TestDiscovery(repo_root=repo_path)
         )
+        parsed_existing_tests = [
+            t for t in existing_test_files
+            if normalize_repo_rel_posix(t, repo_path) in parsed_test_asts
+        ]
         test_conventions = test_discovery.scan_test_conventions(
             repo_path=repo_path,
-            test_files=existing_test_files,
+            test_files=parsed_existing_tests,
             conftest_files=conftest_files,
+            pre_parsed_asts=parsed_test_asts,
+        )
+        test_imports = test_discovery.extract_test_imports(
+            repo_path=repo_path,
+            test_files=parsed_existing_tests,
             pre_parsed_asts=parsed_test_asts,
         )
 
@@ -419,6 +509,7 @@ class AnalysisService:
             ),
             indirect_affected_symbols=indirect_affected_symbols,
             test_conventions=test_conventions,
+            test_imports=test_imports,
         )
 
     @staticmethod
@@ -436,17 +527,22 @@ class AnalysisService:
         return decorators, "\n".join(headers)
 
     @staticmethod
-    def _parse_func_header(header: str) -> Optional[ast.FunctionDef | ast.AsyncFunctionDef]:
-        last_header = header.splitlines()[-1] if header else ""
-        if not last_header.startswith(("def ", "async def ")):
-            return None
-        try:
-            tree = ast.parse(f"{last_header}:\n    pass\n")
-        except SyntaxError:
-            return None
-        if tree.body and isinstance(tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)):
-            return tree.body[0]
-        return None
+    def _parse_all_func_headers(header: str) -> List[ast.FunctionDef | ast.AsyncFunctionDef]:
+        """Parses every folded ``def`` / ``async def`` header line in a signature (WP-11.6)."""
+        parsed: List[ast.FunctionDef | ast.AsyncFunctionDef] = []
+        for line in header.splitlines():
+            stripped = line.strip()
+            if not stripped.startswith(("def ", "async def ")):
+                continue
+            try:
+                tree = ast.parse(f"{stripped}:\n    pass\n")
+            except SyntaxError:
+                continue
+            if tree.body and isinstance(tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)):
+                parsed.append(tree.body[0])
+        return parsed
+
+    _CLASS_INIT_SUFFIX_RE = re.compile(r"\s*\[__init__\([^]]*\)\]\s*$")
 
     @classmethod
     def _compare_symbol_contract(
@@ -455,46 +551,62 @@ class AnalysisService:
         new_sym: SymbolContract,
     ) -> ContractChange:
         """
-        Compares baseline and current SymbolContract signatures statically (A-13).
+        Compares baseline and current SymbolContract signatures statically (A-13, WP-11.5, WP-11.6).
         Detects parameter, default-value, return-annotation, and decorator drift.
         """
         old_decs, old_hdr = cls._split_decorators_and_header(old_sym.signature)
         new_decs, new_hdr = cls._split_decorators_and_header(new_sym.signature)
         decorators_changed = old_decs != new_decs
 
-        old_fn = cls._parse_func_header(old_hdr)
-        new_fn = cls._parse_func_header(new_hdr)
-
-        if old_fn is not None and new_fn is not None:
-            def _param_shape(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
-                def _fmt_arg(a: ast.arg) -> str:
-                    ann = ast.unparse(a.annotation) if a.annotation is not None else ""
-                    return f"{a.arg}:{ann}"
-
-                posonly = [_fmt_arg(a) for a in fn.args.posonlyargs]
-                args = [_fmt_arg(a) for a in fn.args.args]
-                vararg = _fmt_arg(fn.args.vararg) if fn.args.vararg else ""
-                kwonly = [_fmt_arg(a) for a in fn.args.kwonlyargs]
-                kwarg = _fmt_arg(fn.args.kwarg) if fn.args.kwarg else ""
-                return f"{posonly}|{args}|{vararg}|{kwonly}|{kwarg}"
-
-            def _defaults_shape(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
-                pos_defs = [ast.unparse(d) for d in fn.args.defaults]
-                kw_defs = [ast.unparse(d) if d is not None else "None" for d in fn.args.kw_defaults]
-                return f"{pos_defs}|{kw_defs}"
-
-            old_ret = ast.unparse(old_fn.returns) if old_fn.returns is not None else ""
-            new_ret = ast.unparse(new_fn.returns) if new_fn.returns is not None else ""
-
-            parameters_changed = _param_shape(old_fn) != _param_shape(new_fn) or (
-                isinstance(old_fn, ast.AsyncFunctionDef) != isinstance(new_fn, ast.AsyncFunctionDef)
-            )
-            defaults_changed = _defaults_shape(old_fn) != _defaults_shape(new_fn)
-            return_annotation_changed = old_ret != new_ret
-        else:
-            parameters_changed = old_hdr != new_hdr
+        # WP-11.5: Strip trailing [__init__(...)] summary when comparing CLASS contracts so
+        # constructor edits stay attributed to Class.__init__ rather than duplicating onto CLASS.
+        if new_sym.symbol_type == SymbolType.CLASS or old_sym.symbol_type == SymbolType.CLASS:
+            old_cmp_hdr = cls._CLASS_INIT_SUFFIX_RE.sub("", old_hdr).strip()
+            new_cmp_hdr = cls._CLASS_INIT_SUFFIX_RE.sub("", new_hdr).strip()
+            parameters_changed = old_cmp_hdr != new_cmp_hdr
             defaults_changed = False
             return_annotation_changed = False
+        else:
+            old_fns = cls._parse_all_func_headers(old_hdr)
+            new_fns = cls._parse_all_func_headers(new_hdr)
+
+            if old_fns and new_fns:
+                def _param_shape(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+                    def _fmt_arg(a: ast.arg) -> str:
+                        ann = ast.unparse(a.annotation) if a.annotation is not None else ""
+                        return f"{a.arg}:{ann}"
+
+                    posonly = [_fmt_arg(a) for a in fn.args.posonlyargs]
+                    args = [_fmt_arg(a) for a in fn.args.args]
+                    vararg = _fmt_arg(fn.args.vararg) if fn.args.vararg else ""
+                    kwonly = [_fmt_arg(a) for a in fn.args.kwonlyargs]
+                    kwarg = _fmt_arg(fn.args.kwarg) if fn.args.kwarg else ""
+                    return f"{posonly}|{args}|{vararg}|{kwonly}|{kwarg}"
+
+                def _defaults_shape(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+                    pos_defs = [ast.unparse(d) for d in fn.args.defaults]
+                    kw_defs = [ast.unparse(d) if d is not None else "None" for d in fn.args.kw_defaults]
+                    return f"{pos_defs}|{kw_defs}"
+
+                parameters_changed = len(old_fns) != len(new_fns)
+                defaults_changed = False
+                return_annotation_changed = False
+                for old_fn, new_fn in zip(old_fns, new_fns):
+                    if _param_shape(old_fn) != _param_shape(new_fn) or (
+                        isinstance(old_fn, ast.AsyncFunctionDef)
+                        != isinstance(new_fn, ast.AsyncFunctionDef)
+                    ):
+                        parameters_changed = True
+                    if _defaults_shape(old_fn) != _defaults_shape(new_fn):
+                        defaults_changed = True
+                    old_ret = ast.unparse(old_fn.returns) if old_fn.returns is not None else ""
+                    new_ret = ast.unparse(new_fn.returns) if new_fn.returns is not None else ""
+                    if old_ret != new_ret:
+                        return_annotation_changed = True
+            else:
+                parameters_changed = old_hdr != new_hdr
+                defaults_changed = False
+                return_annotation_changed = False
 
         is_body_only = not (
             parameters_changed

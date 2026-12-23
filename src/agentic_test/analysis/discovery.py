@@ -18,7 +18,7 @@ import git
 from git.exc import InvalidGitRepositoryError, NoSuchPathError
 
 from agentic_test.analysis.git_service import GitService
-from agentic_test.core.models import FixtureSummary, TestConventions
+from agentic_test.core.models import FixtureSummary, TestConventions, TestFileImports
 from agentic_test.core.paths import is_excluded_path, is_safe_repo_file, read_python_source
 
 MockingStyle = Literal["unittest.mock", "pytest-mock", "monkeypatch", "mixed"]
@@ -257,3 +257,99 @@ class TestDiscovery:
                     detected.add("pytest-mock")
                 if "monkeypatch" in arg_names:
                     detected.add("monkeypatch")
+
+    def extract_test_imports(
+        self,
+        repo_path: Optional[Path] = None,
+        test_files: Sequence[Path] = (),
+        pre_parsed_asts: Optional[Mapping[str, ast.Module]] = None,
+    ) -> Tuple[TestFileImports, ...]:
+        """
+        Statically extracts module and symbol import targets from existing test files (WP-11.9b).
+
+        - Reuses ``pre_parsed_asts`` (keyed by normalized repo-relative POSIX path) where available
+          to guarantee zero extra disk reads for cached inputs.
+        - Any uncached disk read enforces A-19a Option A confinement via ``is_safe_repo_file``
+          with an explicit repository root.
+        - Extracts top-level and function-local ``Import`` / ``ImportFrom`` statements plus
+          dotted attribute accesses on imported module aliases (e.g. ``mod.attr``).
+        - Purely static metadata; never treats imports as coverage or executes code.
+        """
+        effective_root = self._resolve_explicit_repo_root(repo_path)
+        ast_cache: Mapping[str, ast.Module] = pre_parsed_asts or {}
+
+        def _load_ast(file_path: Path) -> Optional[ast.Module]:
+            rel_path = _normalize_rel_path(file_path, effective_root)
+            rel_key = rel_path.as_posix()
+            if rel_key in ast_cache:
+                return ast_cache[rel_key]
+            candidate = file_path if file_path.is_absolute() else (effective_root / rel_path)
+            if not is_safe_repo_file(effective_root, candidate):
+                return None
+            try:
+                content = read_python_source(candidate)
+            except (OSError, UnicodeDecodeError, LookupError, SyntaxError):
+                return None
+            try:
+                return ast.parse(content, filename=rel_key)
+            except SyntaxError:
+                return None
+
+        results: List[TestFileImports] = []
+        for tf in sorted(test_files, key=lambda p: p.as_posix()):
+            tree = _load_ast(tf)
+            if tree is None:
+                continue
+            rel_tf = _normalize_rel_path(tf, effective_root)
+            targets: Set[str] = set()
+            module_aliases: Dict[str, str] = {}
+
+            # 1. Collect top-level and function-local Import / ImportFrom nodes
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name:
+                            targets.add(alias.name)
+                            bound = alias.asname or alias.name.split(".")[0]
+                            if alias.asname:
+                                module_aliases[alias.asname] = alias.name
+                            else:
+                                module_aliases[alias.name.split(".")[0]] = alias.name.split(".")[0]
+                                module_aliases[alias.name] = alias.name
+                            _ = bound
+                elif isinstance(node, ast.ImportFrom):
+                    if node.module:
+                        targets.add(node.module)
+                        for alias in node.names:
+                            if alias.name != "*":
+                                targets.add(f"{node.module}.{alias.name}")
+                                if alias.asname:
+                                    module_aliases[alias.asname] = f"{node.module}.{alias.name}"
+                    else:
+                        for alias in node.names:
+                            if alias.name != "*":
+                                targets.add(alias.name)
+
+            # 2. Extract dotted attribute accesses rooted at imported module aliases (mod.attr)
+            if module_aliases:
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Attribute):
+                        parts: List[str] = []
+                        cur: ast.AST = node
+                        while isinstance(cur, ast.Attribute):
+                            parts.append(cur.attr)
+                            cur = cur.value
+                        if isinstance(cur, ast.Name) and cur.id in module_aliases:
+                            parts.reverse()
+                            base = module_aliases[cur.id]
+                            if parts:
+                                targets.add(f"{base}.{'.'.join(parts)}")
+
+            results.append(
+                TestFileImports(
+                    test_file=rel_tf,
+                    imported_targets=tuple(sorted(targets)),
+                )
+            )
+
+        return tuple(results)

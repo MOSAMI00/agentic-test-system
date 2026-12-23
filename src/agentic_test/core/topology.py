@@ -91,6 +91,32 @@ def _has_src_package(repo_root: Path) -> bool:
     return (repo_root / "src" / "__init__.py").is_file()
 
 
+def _source_root_from_package_dir_entry(pkg_key: str, raw_dir: str) -> Optional[Path]:
+    """
+    Derives the enclosing import source root from a setuptools ``package-dir`` entry (WP-11.4).
+
+    - Empty key (``""``): returns the normalized directory directly.
+    - Named package or dotted subpackage (``"my_pkg"`` or ``"a.b"``): ascends ``depth``
+      parent levels to yield the enclosing import root.
+    """
+    norm = _normalize_rel_entry(raw_dir)
+    if norm is None:
+        return None
+    cleaned_key = pkg_key.strip()
+    if not cleaned_key:
+        return norm
+    segments = [seg for seg in cleaned_key.split(".") if seg]
+    if not segments:
+        return norm
+    depth = len(segments)
+    norm_parts = () if norm == Path(".") else norm.parts
+    if depth > len(norm_parts):
+        return None
+    if depth == len(norm_parts):
+        return Path(".")
+    return Path(*norm_parts[:-depth])
+
+
 def discover_project_layout(repo_path: Path) -> ProjectLayout:
     """
     Statically inspects ``pyproject.toml``, ``pytest.ini``, and ``setup.cfg`` under
@@ -125,13 +151,13 @@ def discover_project_layout(repo_path: Path) -> ProjectLayout:
             if isinstance(pkg_dir, dict):
                 root_dir_val = pkg_dir.get("")
                 if isinstance(root_dir_val, str):
-                    norm = _normalize_rel_entry(root_dir_val)
+                    norm = _source_root_from_package_dir_entry("", root_dir_val)
                     if norm is not None:
                         source_root_candidates.append(norm)
                 else:
-                    for val in pkg_dir.values():
-                        if isinstance(val, str):
-                            norm = _normalize_rel_entry(val)
+                    for key, val in pkg_dir.items():
+                        if isinstance(key, str) and isinstance(val, str):
+                            norm = _source_root_from_package_dir_entry(key, val)
                             if norm is not None:
                                 source_root_candidates.append(norm)
             packages_cfg = setuptools_cfg.get("packages")
@@ -195,8 +221,8 @@ def discover_project_layout(repo_path: Path) -> ProjectLayout:
         raw_pkg_dir = setup_cfg.get("options", "package_dir")
         for line in raw_pkg_dir.splitlines():
             if "=" in line:
-                _, val = line.split("=", 1)
-                norm = _normalize_rel_entry(val)
+                key, val = line.split("=", 1)
+                norm = _source_root_from_package_dir_entry(key, val)
                 if norm is not None:
                     source_root_candidates.append(norm)
     if setup_cfg.has_section("options.packages.find") and setup_cfg.has_option(

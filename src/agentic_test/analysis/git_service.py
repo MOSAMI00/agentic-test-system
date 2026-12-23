@@ -289,6 +289,34 @@ class GitService:
             ) from exc
         return sorted(tracked)
 
+    def _list_untracked_files(self) -> List[Path]:
+        """
+        Lists non-ignored untracked repository-relative paths using NUL-delimited Git output
+        with command-local ``core.quotepath=false`` (WP-11.2). Validates every path and wraps
+        ``GitError`` in ``RepositoryValidationError``.
+        """
+        repo = self._get_repo()
+        try:
+            raw_output: str = str(
+                repo.git.execute(
+                    ["git", "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "-z"]
+                )
+            )
+        except GitError as exc:
+            raise RepositoryValidationError(
+                f"Failed to list untracked files in '{self.repo_path}': {exc}"
+            ) from exc
+
+        untracked: List[Path] = []
+        for entry in raw_output.split("\0"):
+            if not entry:
+                continue
+            rel_path = Path(entry)
+            if not _is_safe_historical_rel_path(rel_path):
+                continue
+            untracked.append(rel_path)
+        return sorted(set(untracked), key=lambda p: p.as_posix())
+
     def list_existing_test_files(self) -> List[Path]:
         """
         Discovers existing test files matching pytest conventions (test_*.py or *_test.py)
@@ -296,16 +324,8 @@ class GitService:
         (A-19b). Tracked files are retained even when matching .gitignore. Applies A-02c
         exclusions and A-19a confinement; never falls back to raw disk scan on Git failure.
         """
-        repo = self._get_repo()
         candidates: Set[Path] = set(self.list_tracked_files())
-        try:
-            for item in repo.untracked_files:
-                if item:
-                    candidates.add(Path(item))
-        except GitError as exc:
-            raise RepositoryValidationError(
-                f"Failed to list untracked files in '{self.repo_path}': {exc}"
-            ) from exc
+        candidates.update(self._list_untracked_files())
 
         test_files: List[Path] = []
         for rel in sorted(candidates, key=lambda p: p.as_posix()):
@@ -327,10 +347,8 @@ class GitService:
         and non-ignored eligible untracked files (A-03a, A-19a, A-02c, A-03b).
         Tracked files are retained even if they match a .gitignore pattern.
         """
-        repo = self._get_repo()
         candidates: Set[Path] = set(self.list_tracked_files())
-        for item in repo.untracked_files:
-            rel_path = Path(item)
+        for rel_path in self._list_untracked_files():
             if not is_excluded_path(rel_path, repo_root=self.repo_path):
                 candidates.add(rel_path)
 
@@ -369,10 +387,8 @@ class GitService:
         if diff_text:
             diff_hunks.extend(self._parse_unified_diff(diff_text))
 
-        # 2. Check for untracked new files that are not yet in git index
-        untracked = repo.untracked_files
-        for item in untracked:
-            rel_path = Path(item)
+        # 2. Check for untracked new files that are not yet in git index (WP-11.2)
+        for rel_path in self._list_untracked_files():
             if is_excluded_path(rel_path, repo_root=self.repo_path):
                 continue
             if not is_safe_repo_file(self.repo_path, rel_path):
@@ -493,7 +509,19 @@ class GitService:
                 rel_path = Path(rename_to)
                 if not _is_safe_historical_rel_path(old_file_path) or not _is_safe_historical_rel_path(rel_path):
                     continue
-                change_type = ChangeType.RENAMED
+                old_excluded = is_excluded_path(old_file_path, repo_root=self.repo_path)
+                new_excluded = is_excluded_path(rel_path, repo_root=self.repo_path)
+                if old_excluded and new_excluded:
+                    continue
+                if not old_excluded and new_excluded:
+                    # WP-11.3: moving out of non-excluded scope into excluded dir emits DELETED on old path
+                    rel_path = old_file_path
+                    change_type = ChangeType.DELETED
+                elif old_excluded and not new_excluded:
+                    # WP-11.3: moving from excluded dir into non-excluded scope emits ADDED on new path
+                    change_type = ChangeType.ADDED
+                else:
+                    change_type = ChangeType.RENAMED
             else:
                 old_path_str = minus_path
                 new_path_str = plus_path
@@ -519,8 +547,8 @@ class GitService:
 
             # Split into individual hunks starting with @@
             hunk_matches = list(HUNK_HEADER_REGEX.finditer(chunk))
-            if change_type == ChangeType.RENAMED and not hunk_matches:
-                # Pure rename (100% similarity, no text hunks) (A-02a)
+            if change_type in (ChangeType.RENAMED, ChangeType.DELETED, ChangeType.ADDED) and not hunk_matches:
+                # Pure rename, pure cross-boundary deletion, or pure cross-boundary addition (A-02a, WP-11.3)
                 hunks.append(
                     DiffHunk(
                         file_path=rel_path,
@@ -529,7 +557,7 @@ class GitService:
                         old_lines=0,
                         new_start=0,
                         new_lines=0,
-                        change_type=ChangeType.RENAMED,
+                        change_type=change_type,
                         content="",
                     )
                 )

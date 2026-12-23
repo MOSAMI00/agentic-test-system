@@ -108,6 +108,17 @@ class TestConventions(BaseModel):
     available_fixtures: Tuple[FixtureSummary, ...] = Field(default_factory=tuple)
 
 
+class TestFileImports(BaseModel):
+    """
+    Immutable static import targets extracted from an existing test file (WP-11.9b).
+    """
+    __test__ = False
+    model_config = ConfigDict(frozen=True)
+
+    test_file: Path
+    imported_targets: Tuple[str, ...] = Field(default_factory=tuple)
+
+
 class ContractChange(BaseModel):
     """
     Immutable baseline-to-current contract drift evidence for a surviving symbol (A-13).
@@ -173,6 +184,10 @@ class RepositorySnapshot(BaseModel):
     test_conventions: TestConventions = Field(
         default_factory=TestConventions,
         description="Static repository test conventions (mocking style and conftest fixtures, A-11b).",
+    )
+    test_imports: Tuple[TestFileImports, ...] = Field(
+        default_factory=tuple,
+        description="Static module and symbol import targets per existing test file (WP-11.9b).",
     )
 
 
