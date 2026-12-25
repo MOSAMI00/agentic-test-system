@@ -383,10 +383,22 @@ class CoverageExtractor:
                         if ctxs:
                             line_pairs.append((line_no, ctxs))
             line_pairs.sort(key=lambda pair: pair[0])
+            missing_lines_val: Optional[Tuple[int, ...]] = None
+            if "missing_lines" in entry and isinstance(entry["missing_lines"], list):
+                missing_lines_val = tuple(
+                    sorted(
+                        {
+                            int(ln)
+                            for ln in entry["missing_lines"]
+                            if isinstance(ln, int) and not isinstance(ln, bool)
+                        }
+                    )
+                )
             parsed_files.append(
                 SymbolCoverageContexts(
                     file_path=Path(norm_key),
                     line_contexts=tuple(line_pairs),
+                    missing_lines=missing_lines_val,
                 )
             )
 

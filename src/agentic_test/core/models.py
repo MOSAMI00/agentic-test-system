@@ -200,6 +200,7 @@ class SymbolCoverageContexts(BaseModel):
 
     file_path: Path
     line_contexts: Tuple[Tuple[int, Tuple[str, ...]], ...] = Field(default_factory=tuple)
+    missing_lines: Optional[Tuple[int, ...]] = Field(default=None)
 
 
 class BaselineCoverageMap(BaseModel):

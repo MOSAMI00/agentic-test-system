@@ -14,12 +14,14 @@ WP-09 / GATE-08 (A-11c, U-01):
 from collections import defaultdict
 from pathlib import Path
 import posixpath
+import re
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 import uuid
 
 from agentic_test.core.models import (
     BaselineCoverageMap,
     ChangeType,
+    DiffHunk,
     ExecutionPlan,
     RepositorySnapshot,
     SymbolContract,
@@ -179,6 +181,35 @@ def _is_test_file_path(norm_path: str) -> bool:
     return name.startswith("test_") or name.endswith("_test.py")
 
 
+_HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
+def _extract_added_lines_from_hunk(hunk: DiffHunk) -> Set[int]:
+    """
+    Structurally extracts 1-indexed new-file line numbers added ('+') in a DiffHunk (PL-01).
+    - Starts at hunk.new_start and resets on each '@@ ... +N... @@' header.
+    - '+' lines emit current new-file line and increment (never checks '+++' inside a body).
+    - ' ' context lines increment; '-' lines and '\\ No newline' markers do not.
+    """
+    if not hunk.content:
+        return set()
+    added: Set[int] = set()
+    cur_new = hunk.new_start
+    for line in hunk.content.splitlines():
+        header_match = _HUNK_HEADER_RE.match(line)
+        if header_match is not None:
+            cur_new = int(header_match.group(1))
+            continue
+        if line.startswith("\\"):
+            continue
+        if line.startswith("+"):
+            added.add(cur_new)
+            cur_new += 1
+        elif line.startswith(" "):
+            cur_new += 1
+    return added
+
+
 def _qualified_import_targets_for_symbol(sym: SymbolContract) -> Set[str]:
     """
     Exact qualified import targets for a deleted or contract-changed symbol (PL-02, PL-09).
@@ -275,6 +306,7 @@ class ExecutionPlanner:
 
         positively_associated_symbols: Set[str] = set()
         symbol_to_test_files: Dict[str, Set[Path]] = defaultdict(set)
+        partial_coverage_regression_tests: Set[Path] = set()
         rejected_ambiguous_keys: Set[str] = set()
         rejected_unmatched_keys: Set[str] = set()
 
@@ -301,13 +333,25 @@ class ExecutionPlanner:
             and all_actionable_symbols
         ):
             # PL-05: merge colliding normalized cov_by_file entries deterministically.
+            # PL-01 (OD-02 = A): merge missing_lines; if any colliding entry is None, merged is None.
             cov_by_file_merged: Dict[str, Dict[int, Set[str]]] = defaultdict(lambda: defaultdict(set))
+            missing_by_file_merged: Dict[str, Optional[Set[int]]] = {}
             for entry in baseline_coverage.files:
                 norm_file = _canonical_rel_posix(entry.file_path.as_posix())
                 if norm_file is None:
                     continue
                 for line_no, ctxs in entry.line_contexts:
                     cov_by_file_merged[norm_file][line_no].update(ctxs)
+                if norm_file not in missing_by_file_merged:
+                    missing_by_file_merged[norm_file] = (
+                        None if entry.missing_lines is None else set(entry.missing_lines)
+                    )
+                else:
+                    existing_missing = missing_by_file_merged[norm_file]
+                    if existing_missing is None or entry.missing_lines is None:
+                        missing_by_file_merged[norm_file] = None
+                    else:
+                        existing_missing.update(entry.missing_lines)
 
             cov_by_file: Dict[str, Tuple[Tuple[int, Tuple[str, ...]], ...]] = {
                 norm_file: tuple(
@@ -317,18 +361,30 @@ class ExecutionPlanner:
                 for norm_file, line_map in cov_by_file_merged.items()
             }
 
+            added_lines_by_file: Dict[str, Set[int]] = defaultdict(set)
+            if not bootstrap:
+                for hunk in snapshot.diff_hunks:
+                    norm_hunk = _canonical_rel_posix(
+                        hunk.file_path.as_posix(),
+                        repo_root_posix=repo_root_posix,
+                    )
+                    if norm_hunk is not None:
+                        added_lines_by_file[norm_hunk].update(_extract_added_lines_from_hunk(hunk))
+
             for sym in all_actionable_symbols:
                 body_start = sym.body_start_line if sym.body_start_line is not None else sym.line_range[0]
                 body_end = sym.line_range[1]
                 if body_end < body_start:
                     continue
 
+                matched_key: Optional[str] = None
                 matched_line_contexts: Optional[Tuple[Tuple[int, Tuple[str, ...]], ...]] = None
                 for key in sorted(_symbol_cov_keys(sym, snapshot.project_layout.source_roots)):
                     if key in cov_by_file:
+                        matched_key = key
                         matched_line_contexts = cov_by_file[key]
                         break
-                if not matched_line_contexts:
+                if matched_key is None or not matched_line_contexts:
                     continue
 
                 # PL-06: Exclude same-file child method / nested class spans strictly inside
@@ -353,6 +409,27 @@ class ExecutionPlanner:
                             if sym.line_range[0] <= other.line_range[0] and other.line_range[1] <= sym.line_range[1]:
                                 child_spans.append(other.line_range)
 
+                # PL-01 (OD-02 = A): Determine whether any diff-added line inside the symbol's
+                # own body is proven uncovered via missing_lines (never from |run absence alone).
+                has_uncovered_added_line = False
+                if not bootstrap:
+                    matched_missing = missing_by_file_merged.get(matched_key)
+                    if matched_missing:
+                        sym_norm_path = _canonical_rel_posix(
+                            sym.file_path.as_posix(),
+                            repo_root_posix=repo_root_posix,
+                        )
+                        if sym_norm_path is not None:
+                            added_for_sym = added_lines_by_file.get(sym_norm_path, set())
+                            added_in_body = {
+                                ln
+                                for ln in added_for_sym
+                                if body_start <= ln <= body_end
+                                and not (child_spans and any(cs <= ln <= ce for cs, ce in child_spans))
+                            }
+                            if added_in_body & matched_missing:
+                                has_uncovered_added_line = True
+
                 for line_no, ctxs in matched_line_contexts:
                     if body_start <= line_no <= body_end:
                         if child_spans and any(cs <= line_no <= ce for cs, ce in child_spans):
@@ -375,8 +452,13 @@ class ExecutionPlanner:
                                 # PL-14: exclude ignored tests from |run associations too.
                                 if norm_match in ignored_set:
                                     continue
-                                positively_associated_symbols.add(sym.qualified_name)
-                                symbol_to_test_files[sym.qualified_name].add(canonical_test_path)
+                                if has_uncovered_added_line:
+                                    # PL-01 partial coverage: keep existing regression test,
+                                    # but do NOT mark the symbol fully covered.
+                                    partial_coverage_regression_tests.add(canonical_test_path)
+                                else:
+                                    positively_associated_symbols.add(sym.qualified_name)
+                                    symbol_to_test_files[sym.qualified_name].add(canonical_test_path)
                             elif len(matches) > 1:
                                 rejected_ambiguous_keys.add(extracted_key)
                             else:
@@ -526,6 +608,18 @@ class ExecutionPlanner:
             rationale = (
                 f"{rationale} [static test_imports selected {len(extra_import_selected_tests)} "
                 f"regression test file(s); not treated as execution coverage]"
+            )
+
+        if partial_coverage_regression_tests:
+            existing_tests_to_run = tuple(
+                sorted(
+                    set(existing_tests_to_run) | partial_coverage_regression_tests,
+                    key=lambda p: p.as_posix(),
+                )
+            )
+            rationale = (
+                f"{rationale} [PL-01: uncovered added executable line(s) detected; "
+                f"retained {len(partial_coverage_regression_tests)} existing regression test file(s)]"
             )
 
         # PL-07 / PL-15 (OD-05 = A): Root test-runner config edits schedule all eligible
