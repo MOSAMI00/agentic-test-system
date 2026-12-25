@@ -257,7 +257,7 @@ def test_a05a_class_signature_and_method_vs_field_affectedness() -> None:
         "from dataclasses import dataclass\n"
         "\n"
         "class Plain:\n"
-        "    pass\n"
+        "    VALUE = 1\n"
         "\n"
         "class BankAccount(object):\n"
         "    def __init__(self, balance: int = 0) -> None:\n"

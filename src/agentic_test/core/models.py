@@ -68,6 +68,10 @@ class SymbolContract(BaseModel):
         default=None,
         description="1-indexed first executable body line after decorators, def/class header, and docstring (A-11c).",
     )
+    is_declarative_stub: bool = Field(
+        default=False,
+        description="True for runtime-non-executable declarative stubs (PL-04, OD-04 = A).",
+    )
 
 
 class ProjectLayout(BaseModel):

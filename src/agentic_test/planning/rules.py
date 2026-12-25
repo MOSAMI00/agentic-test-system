@@ -413,17 +413,30 @@ def evaluate_precedence_rules(
                 (sym.qualified_name, _canonical_symbol_file_posix(sym.file_path))
             )
 
-    effective_uncovered = [
-        sym
-        for sym in surviving_uncovered
-        if not (
+    # PL-04 (OD-04 = A): Exclude runtime-non-executable declarative stubs after WP-04b
+    # class suppression (which uses dedup_affected BEFORE stub exclusion so a Protocol
+    # class whose method stubs are excluded is never re-targeted).
+    excluded_stub_count = 0
+    effective_uncovered: List[SymbolContract] = []
+    for sym in surviving_uncovered:
+        if (
             sym.symbol_type == SymbolType.CLASS
             and (sym.qualified_name, _canonical_symbol_file_posix(sym.file_path))
             in diff_classes_with_methods
-        )
-    ]
+        ):
+            continue
+        if sym.is_declarative_stub:
+            excluded_stub_count += 1
+            continue
+        effective_uncovered.append(sym)
 
-    # Rule P3: All surviving affected symbols covered (or uncovered CLASS suppressed under OD-10 = A)
+    stub_note = (
+        f" (excluded {excluded_stub_count} declarative stub(s))"
+        if excluded_stub_count > 0
+        else ""
+    )
+
+    # Rule P3: All surviving affected symbols covered (or uncovered CLASS suppressed / stubs excluded)
     if len(effective_uncovered) == 0:
         tests_to_run_p3: Set[Path] = set(modified_test_set) | indirect_covered_tests
         for sym in surviving_covered:
@@ -431,13 +444,32 @@ def evaluate_precedence_rules(
         for sym in deleted_covered:
             tests_to_run_p3.update(symbol_to_test_files.get(sym.qualified_name, set()))
 
+        if (
+            len(tests_to_run_p3) == 0
+            and len(surviving_covered) == 0
+            and len(deleted_covered) == 0
+            and excluded_stub_count > 0
+        ):
+            return RoutingDecision(
+                route=WorkflowRoute.ROUTE_NO_OP,
+                rationale=_append_conflict_note(
+                    f"All affected symbols are non-executable declarative stubs{stub_note}",
+                    all_conflicts,
+                ),
+                target_symbols=(),
+                existing_tests_to_run=(),
+            )
+
         if len(deleted_covered) > 0:
             p3_rationale = (
                 f"All {len(dedup_affected)} surviving affected symbols possess positive static test associations, "
-                f"plus {len(deleted_covered)} deleted symbol(s) with regression tests: regression execution"
+                f"plus {len(deleted_covered)} deleted symbol(s) with regression tests: regression execution{stub_note}"
             )
         else:
-            p3_rationale = f"All {len(dedup_affected)} affected symbols possess positive static test associations: regression execution"
+            p3_rationale = (
+                f"All {len(dedup_affected)} affected symbols possess positive static test associations: "
+                f"regression execution{stub_note}"
+            )
 
         return RoutingDecision(
             route=WorkflowRoute.ROUTE_TO_DOCKER_EXECUTION,
@@ -460,10 +492,13 @@ def evaluate_precedence_rules(
     if len(deleted_covered) > 0:
         p4_rationale = (
             f"Uncovered affected symbols detected: test generation required for {len(effective_uncovered)} of "
-            f"{len(dedup_affected)} symbols; {len(deleted_covered)} deleted symbol(s) included in regression tests"
+            f"{len(dedup_affected)} symbols; {len(deleted_covered)} deleted symbol(s) included in regression tests{stub_note}"
         )
     else:
-        p4_rationale = f"Uncovered affected symbols detected: test generation required for {len(effective_uncovered)} of {len(dedup_affected)} symbols"
+        p4_rationale = (
+            f"Uncovered affected symbols detected: test generation required for {len(effective_uncovered)} of "
+            f"{len(dedup_affected)} symbols{stub_note}"
+        )
 
     return RoutingDecision(
         route=WorkflowRoute.ROUTE_TO_TEST_GENERATION,
@@ -524,6 +559,7 @@ def evaluate_bootstrap_rules(
 
     covered: List[SymbolContract] = []
     uncovered: List[SymbolContract] = []
+    boot_excluded_stubs = 0
     for sym in dedup_all:
         if (
             sym.symbol_type == SymbolType.CLASS
@@ -531,16 +567,25 @@ def evaluate_bootstrap_rules(
             in classes_with_methods
         ):
             continue
+        if sym.is_declarative_stub:
+            boot_excluded_stubs += 1
+            continue
         if sym.qualified_name in positively_associated_symbols:
             covered.append(sym)
         else:
             uncovered.append(sym)
 
+    boot_stub_note = (
+        f" (excluded {boot_excluded_stubs} declarative stub(s))"
+        if boot_excluded_stubs > 0
+        else ""
+    )
+
     if len(uncovered) == 0:
         return RoutingDecision(
             route=WorkflowRoute.ROUTE_NO_OP,
             rationale=_append_conflict_note(
-                f"Bootstrap scan complete: all {len(dedup_all)} application symbols possess positive test associations",
+                f"Bootstrap scan complete: all {len(dedup_all)} application symbols possess positive test associations{boot_stub_note}",
                 all_conflicts,
             ),
             target_symbols=(),
@@ -556,7 +601,7 @@ def evaluate_bootstrap_rules(
 
     rationale = _append_conflict_note(
         f"Bootstrap mode: test generation scheduled for {len(ordered_targets)} "
-        f"uncovered symbol(s) out of {len(uncovered)} total uncovered",
+        f"uncovered symbol(s) out of {len(uncovered)} total uncovered{boot_stub_note}",
         all_conflicts,
     )
 

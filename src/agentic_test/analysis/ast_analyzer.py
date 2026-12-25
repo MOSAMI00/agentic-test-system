@@ -126,6 +126,67 @@ def _node_body_start_line(
     return body[start_idx].lineno
 
 
+def _is_declarative_body(stmts: Sequence[ast.stmt]) -> bool:
+    """
+    True iff every statement in `stmts` is `pass`, a docstring string constant,
+    or `...` (Ellipsis) (PL-04, OD-04 = A). Empty bodies also return True.
+    """
+    for stmt in stmts:
+        if isinstance(stmt, ast.Pass):
+            continue
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+            if stmt.value.value is Ellipsis or isinstance(stmt.value.value, str):
+                continue
+        return False
+    return True
+
+
+def _is_abstractmethod_decorator(dec: ast.expr) -> bool:
+    """Matches @abstractmethod and @abc.abstractmethod (including call forms if any)."""
+    target: ast.expr = dec.func if isinstance(dec, ast.Call) else dec
+    if isinstance(target, ast.Name):
+        return target.id == "abstractmethod"
+    if isinstance(target, ast.Attribute) and target.attr == "abstractmethod":
+        return isinstance(target.value, ast.Name) and target.value.id == "abc"
+    return False
+
+
+def _has_abstractmethod_decorator(
+    node: Union[ast.FunctionDef, ast.AsyncFunctionDef],
+) -> bool:
+    return any(_is_abstractmethod_decorator(d) for d in node.decorator_list)
+
+
+def _is_protocol_base(base: ast.expr) -> bool:
+    """Matches Protocol, typing.Protocol, typing_extensions.Protocol (and subscripted forms)."""
+    target: ast.expr = base.value if isinstance(base, ast.Subscript) else base
+    if isinstance(target, ast.Name):
+        return target.id == "Protocol"
+    if isinstance(target, ast.Attribute) and target.attr == "Protocol":
+        return isinstance(target.value, ast.Name) and target.value.id in ("typing", "typing_extensions")
+    return False
+
+
+def _is_protocol_class(node: ast.ClassDef) -> bool:
+    return any(_is_protocol_base(b) for b in node.bases)
+
+
+def _is_dataclass_class(node: ast.ClassDef) -> bool:
+    """Matches @dataclass and @dataclasses.dataclass (optionally called with kwargs)."""
+    for dec in node.decorator_list:
+        target: ast.expr = dec.func if isinstance(dec, ast.Call) else dec
+        if isinstance(target, ast.Name) and target.id == "dataclass":
+            return True
+        if (
+            isinstance(target, ast.Attribute)
+            and target.attr == "dataclass"
+            and isinstance(target.value, ast.Name)
+            and target.value.id == "dataclasses"
+        ):
+            return True
+    return False
+
+
 def _is_overload_decorator(dec: ast.expr) -> bool:
     """Matches @overload, @typing.overload, and @typing_extensions.overload (A-17a)."""
     if isinstance(dec, ast.Name):
@@ -318,6 +379,7 @@ class PythonASTAnalyzer(CodeAnalyzer):
         file_path: Path,
         is_class_scope: bool,
         out: List[SymbolContract],
+        is_protocol_scope: bool = False,
     ) -> None:
         """
         Extracts symbols from a module or class scope with:
@@ -358,6 +420,7 @@ class PythonASTAnalyzer(CodeAnalyzer):
                         if contract.body_start_line is not None
                         else existing.body_start_line
                     ),
+                    is_declarative_stub=existing.is_declarative_stub and contract.is_declarative_stub,
                 )
             else:
                 emitted_index[qn] = len(out)
@@ -388,6 +451,10 @@ class PythonASTAnalyzer(CodeAnalyzer):
                     sig = "\n".join([*(ss for _, ss in stubs), sig])
 
                 doc = ast.get_docstring(node)
+                is_fn_stub = _is_declarative_body(node.body) and (
+                    _has_abstractmethod_decorator(node)
+                    or (is_class_scope and is_protocol_scope)
+                )
                 _record_contract(
                     SymbolContract(
                         qualified_name=qualname,
@@ -398,6 +465,7 @@ class PythonASTAnalyzer(CodeAnalyzer):
                         docstring=doc,
                         is_affected=False,
                         body_start_line=_node_body_start_line(node),
+                        is_declarative_stub=is_fn_stub,
                     )
                 )
 
@@ -406,6 +474,9 @@ class PythonASTAnalyzer(CodeAnalyzer):
                 cls_line_range = _node_line_range(node)
                 cls_doc = ast.get_docstring(node)
                 cls_sig = _format_class_signature(node)
+                cls_is_protocol = _is_protocol_class(node)
+                # @dataclass synthesizes executable runtime methods even with a `pass` body.
+                cls_is_stub = _is_declarative_body(node.body) and not _is_dataclass_class(node)
 
                 _record_contract(
                     SymbolContract(
@@ -417,6 +488,7 @@ class PythonASTAnalyzer(CodeAnalyzer):
                         docstring=cls_doc,
                         is_affected=False,
                         body_start_line=_node_body_start_line(node),
+                        is_declarative_stub=cls_is_stub,
                     )
                 )
 
@@ -426,6 +498,7 @@ class PythonASTAnalyzer(CodeAnalyzer):
                     file_path=file_path,
                     is_class_scope=True,
                     out=out,
+                    is_protocol_scope=cls_is_protocol,
                 )
 
         # Flush any stub-only @overload definitions (e.g., stub files without concrete def)
@@ -442,6 +515,7 @@ class PythonASTAnalyzer(CodeAnalyzer):
                     signature=merged_sig,
                     docstring=None,
                     is_affected=False,
+                    is_declarative_stub=True,
                 )
             )
 
