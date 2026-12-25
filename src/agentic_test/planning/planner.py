@@ -21,8 +21,10 @@ from agentic_test.core.models import (
     ExecutionPlan,
     RepositorySnapshot,
     SymbolContract,
+    WorkflowRoute,
 )
 from agentic_test.planning.rules import (
+    are_all_hunks_non_code,
     compute_decision_hash,
     evaluate_bootstrap_rules,
     evaluate_precedence_rules,
@@ -113,6 +115,23 @@ class ExecutionPlanner:
                 f"Cannot plan execution for invalid RepositorySnapshot (A-07b): {details}"
             )
 
+        if isinstance(max_targets, bool) or not isinstance(max_targets, int) or max_targets < 1:
+            raise ValueError(
+                f"max_targets must be a non-bool int >= 1, got {max_targets!r}"
+            )
+
+        # Single unified baseline_unusable rule (Planning WP-01 / PL-03):
+        # - Missing baseline evidence (None) is never a failed run.
+        # - collection_failed=True takes precedence over any non-empty/partial payload.
+        # - Any exit_code outside (0, 1, 5) is treated as unusable regardless of payload.
+        baseline_unusable = (
+            baseline_coverage is not None
+            and (
+                baseline_coverage.collection_failed
+                or baseline_coverage.exit_code not in (0, 1, 5)
+            )
+        )
+
         positively_associated_symbols: Set[str] = set()
         symbol_to_test_files: Dict[str, Set[Path]] = defaultdict(set)
 
@@ -126,9 +145,10 @@ class ExecutionPlanner:
             )
 
         # Match dynamic '|run' contexts strictly against executable body lines [body_start_line, end_line]
+        # PL-08: fall back to line_range[0] when body_start_line is None (strict '|run'-only rule preserved).
         if (
             baseline_coverage is not None
-            and not baseline_coverage.collection_failed
+            and not baseline_unusable
             and all_actionable_symbols
         ):
             cov_by_file: Dict[str, Tuple[Tuple[int, Tuple[str, ...]], ...]] = {
@@ -136,9 +156,7 @@ class ExecutionPlanner:
                 for entry in baseline_coverage.files
             }
             for sym in all_actionable_symbols:
-                if sym.body_start_line is None:
-                    continue
-                body_start = sym.body_start_line
+                body_start = sym.body_start_line if sym.body_start_line is not None else sym.line_range[0]
                 body_end = sym.line_range[1]
                 if body_end < body_start:
                     continue
@@ -178,42 +196,109 @@ class ExecutionPlanner:
                 indirect_affected_symbols=snapshot.indirect_affected_symbols,
             )
 
-        # Safe fallback when baseline collection fails (exit code 2):
-        # never fabricate symbol association; ensure affected existing tests still run.
+        # Safe fallback when baseline coverage is unusable (PL-03):
+        # never fabricate symbol association; union non-ignored fallback tests
+        # (outside Rule P1 clean tree and Rule P2 non-code exits).
+        route = decision.route
         existing_tests_to_run = decision.existing_tests_to_run
         rationale = decision.rationale
+        is_fast_static_exit = (not bootstrap) and (
+            len(snapshot.diff_hunks) == 0 or are_all_hunks_non_code(snapshot.diff_hunks)
+        )
+
+        if baseline_unusable and not is_fast_static_exit:
+            assert baseline_coverage is not None
+            ignored_set = {_norm_posix(p) for p in baseline_coverage.ignored_test_files}
+            fallback_source = (
+                tuple(snapshot.modified_test_files)
+                if snapshot.modified_test_files
+                else snapshot.existing_test_files
+            )
+            fallback_tests = tuple(
+                sorted(
+                    {p for p in fallback_source if _norm_posix(p) not in ignored_set},
+                    key=lambda p: p.as_posix(),
+                )
+            )
+            if fallback_tests:
+                existing_tests_to_run = tuple(
+                    sorted(
+                        set(existing_tests_to_run) | set(fallback_tests),
+                        key=lambda p: p.as_posix(),
+                    )
+                )
+                rationale = (
+                    f"{rationale} [baseline collection failed (exit_code={baseline_coverage.exit_code}); "
+                    f"falling back to {len(fallback_tests)} existing test file(s) without fabricated associations]"
+                )
+                if route == WorkflowRoute.ROUTE_NO_OP and not decision.target_symbols:
+                    route = WorkflowRoute.ROUTE_TO_DOCKER_EXECUTION
+            elif route == WorkflowRoute.ROUTE_NO_OP and not decision.target_symbols:
+                rationale = (
+                    f"{rationale} [baseline collection failed (exit_code={baseline_coverage.exit_code}); "
+                    f"no eligible non-ignored tests remain to schedule]"
+                )
+
+        # PL-16 (OD-07 = A): exit_code == 1 with affected_symbols == () outside Rule P1/P2.
+        # Schedule all eligible non-ignored existing tests unioned with eligible modified tests;
+        # if no eligible test exists, schedule none and do not claim diagnosis will run.
         if (
-            baseline_coverage is not None
-            and baseline_coverage.collection_failed
-            and snapshot.existing_test_files
-            and not existing_tests_to_run
+            not bootstrap
+            and not is_fast_static_exit
+            and baseline_coverage is not None
+            and not baseline_unusable
+            and baseline_coverage.exit_code == 1
+            and len(snapshot.affected_symbols) == 0
+            and not decision.target_symbols
         ):
             ignored_set = {_norm_posix(p) for p in baseline_coverage.ignored_test_files}
-            fallback_tests = tuple(
+            eligible_tests = tuple(
                 sorted(
                     {
                         p
                         for p in (
-                            tuple(snapshot.modified_test_files)
-                            if snapshot.modified_test_files
-                            else snapshot.existing_test_files
+                            set(snapshot.existing_test_files) | set(snapshot.modified_test_files)
                         )
                         if _norm_posix(p) not in ignored_set
                     },
                     key=lambda p: p.as_posix(),
                 )
             )
-            if fallback_tests:
-                existing_tests_to_run = fallback_tests
-                rationale = (
-                    f"{rationale} [baseline collection failed (exit_code={baseline_coverage.exit_code}); "
-                    f"falling back to {len(fallback_tests)} existing test file(s) without fabricated associations]"
+            if eligible_tests:
+                existing_tests_to_run = tuple(
+                    sorted(
+                        set(existing_tests_to_run) | set(eligible_tests),
+                        key=lambda p: p.as_posix(),
+                    )
                 )
+                route = WorkflowRoute.ROUTE_TO_DOCKER_EXECUTION
+                rationale = (
+                    f"{rationale} [baseline tests exited with exit_code=1 and no affected symbols; "
+                    f"scheduling {len(eligible_tests)} eligible existing/modified test file(s)]"
+                )
+            else:
+                if existing_tests_to_run and all(
+                    _norm_posix(p) in ignored_set for p in existing_tests_to_run
+                ):
+                    existing_tests_to_run = ()
+                if not existing_tests_to_run:
+                    route = WorkflowRoute.ROUTE_NO_OP
+                rationale = (
+                    f"{rationale} [baseline tests exited with exit_code=1 and no affected symbols; "
+                    f"no eligible non-ignored tests exist to schedule]"
+                )
+
+        # Planning-level consistency guard (PL-03): never return ROUTE_NO_OP with scheduled tests or targets.
+        if route == WorkflowRoute.ROUTE_NO_OP:
+            if decision.target_symbols:
+                route = WorkflowRoute.ROUTE_TO_TEST_GENERATION
+            elif existing_tests_to_run:
+                route = WorkflowRoute.ROUTE_TO_DOCKER_EXECUTION
 
         # Compute deterministic audit hash
         decision_hash = compute_decision_hash(
             source_tree_hash=snapshot.source_tree_hash,
-            route=decision.route,
+            route=route,
             target_symbols=decision.target_symbols,
             existing_tests_to_run=existing_tests_to_run,
             rationale=rationale,
@@ -221,7 +306,7 @@ class ExecutionPlanner:
 
         return ExecutionPlan(
             plan_id=str(uuid.uuid4()),
-            route=decision.route,
+            route=route,
             rationale=rationale,
             target_symbols=decision.target_symbols,
             existing_tests_to_run=existing_tests_to_run,

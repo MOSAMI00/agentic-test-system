@@ -314,6 +314,15 @@ def evaluate_bootstrap_rules(
     Returns:
         RoutingDecision detailing route, rationale, target symbols, and existing tests to run.
     """
+    if (
+        isinstance(max_bootstrap_targets, bool)
+        or not isinstance(max_bootstrap_targets, int)
+        or max_bootstrap_targets < 1
+    ):
+        raise ValueError(
+            f"max_bootstrap_targets must be a non-bool int >= 1, got {max_bootstrap_targets!r}"
+        )
+
     if len(all_symbols) == 0:
         return RoutingDecision(
             route=WorkflowRoute.ROUTE_NO_OP,
@@ -352,8 +361,7 @@ def evaluate_bootstrap_rules(
         )
 
     ordered_targets = order_symbols_structurally(uncovered)
-    if max_bootstrap_targets > 0:
-        ordered_targets = ordered_targets[:max_bootstrap_targets]
+    ordered_targets = ordered_targets[:max_bootstrap_targets]
 
     regression_tests: Set[Path] = set()
     for sym in covered:
