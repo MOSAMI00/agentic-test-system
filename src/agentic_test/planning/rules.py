@@ -19,32 +19,6 @@ from agentic_test.core.models import (
     WorkflowRoute,
 )
 
-NON_CODE_EXTENSIONS: FrozenSet[str] = frozenset({
-    ".md",
-    ".markdown",
-    ".txt",
-    ".rst",
-    ".yaml",
-    ".yml",
-    ".toml",
-    ".json",
-    ".xml",
-    ".csv",
-    ".tsv",
-    ".ini",
-    ".cfg",
-    ".png",
-    ".jpg",
-    ".jpeg",
-    ".gif",
-    ".svg",
-    ".ico",
-    ".lock",
-    ".gitignore",
-    ".gitattributes",
-})
-
-
 PYTHON_CODE_EXTENSIONS: FrozenSet[str] = frozenset({".py", ".pyi"})
 
 ROOT_TEST_RUNNER_CONFIGS: FrozenSet[str] = frozenset({
@@ -543,7 +517,7 @@ def evaluate_precedence_rules(
             existing_tests_to_run=tuple(sorted(tests_to_run_p3, key=lambda p: p.as_posix())),
         )
 
-    # Rule P4: At least one surviving affected symbol lacks positive static test association
+    # Rule P4: At least one surviving affected symbol lacks positive test association
     # Target symbols: ONLY surviving uncovered affected symbols, ordered structurally.
     # Deleted symbols and indirect upstream callers are strictly excluded from target_symbols (INV-03 / Constraint 7).
     ordered_target_symbols = order_symbols_structurally(effective_uncovered)

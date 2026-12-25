@@ -70,13 +70,6 @@ def _canonical_rel_posix(raw: str, repo_root_posix: Optional[str] = None) -> Opt
     return norm
 
 
-def _norm_posix(path: Path) -> str:
-    canon = _canonical_rel_posix(path.as_posix())
-    if canon is not None:
-        return canon
-    return posixpath.normpath(path.as_posix().replace("\\", "/"))
-
-
 def _symbol_cov_keys(sym: SymbolContract, source_roots: Sequence[Path]) -> Set[str]:
     """Candidate normalized paths matching coverage.json keys for a symbol's file."""
     base = _canonical_rel_posix(sym.file_path.as_posix())
@@ -453,9 +446,10 @@ class ExecutionPlanner:
                                 if norm_match in ignored_set:
                                     continue
                                 if has_uncovered_added_line:
-                                    # PL-01 partial coverage: keep existing regression test,
-                                    # but do NOT mark the symbol fully covered.
-                                    partial_coverage_regression_tests.add(canonical_test_path)
+                                    # PL-01 partial coverage: keep existing regression test for
+                                    # runnable symbols, but never for declarative stubs (CR-02).
+                                    if not sym.is_declarative_stub:
+                                        partial_coverage_regression_tests.add(canonical_test_path)
                                 else:
                                     positively_associated_symbols.add(sym.qualified_name)
                                     symbol_to_test_files[sym.qualified_name].add(canonical_test_path)
@@ -678,7 +672,13 @@ class ExecutionPlanner:
                     {
                         p
                         for p in fallback_source
-                        if (_canonical_rel_posix(p.as_posix()) not in ignored_set)
+                        if (
+                            _canonical_rel_posix(
+                                p.as_posix(),
+                                repo_root_posix=repo_root_posix,
+                            )
+                            not in ignored_set
+                        )
                     },
                     key=lambda p: p.as_posix(),
                 )
@@ -721,7 +721,13 @@ class ExecutionPlanner:
                         for p in (
                             set(snapshot.existing_test_files) | set(snapshot.modified_test_files)
                         )
-                        if (_canonical_rel_posix(p.as_posix()) not in ignored_set)
+                        if (
+                            _canonical_rel_posix(
+                                p.as_posix(),
+                                repo_root_posix=repo_root_posix,
+                            )
+                            not in ignored_set
+                        )
                     },
                     key=lambda p: p.as_posix(),
                 )
@@ -740,7 +746,13 @@ class ExecutionPlanner:
                 )
             else:
                 if existing_tests_to_run and all(
-                    (_canonical_rel_posix(p.as_posix()) in ignored_set)
+                    (
+                        _canonical_rel_posix(
+                            p.as_posix(),
+                            repo_root_posix=repo_root_posix,
+                        )
+                        in ignored_set
+                    )
                     for p in existing_tests_to_run
                 ):
                     existing_tests_to_run = ()
