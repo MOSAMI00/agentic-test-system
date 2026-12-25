@@ -542,7 +542,9 @@ class AnalysisService:
                 parsed.append(tree.body[0])
         return parsed
 
-    _CLASS_INIT_SUFFIX_RE = re.compile(r"\s*\[__init__\([^]]*\)\]\s*$")
+    # Match only the trailing generated " [__init__(...)]" summary emitted by _format_class_signature,
+    # allowing nested brackets such as list[int], Optional[str], and [] defaults (WP-11.5 follow-up).
+    _CLASS_INIT_SUFFIX_RE = re.compile(r" \[__init__\(.*\)\]\s*$")
 
     @classmethod
     def _compare_symbol_contract(

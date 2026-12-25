@@ -21,7 +21,7 @@ from agentic_test.analysis.ast_analyzer import (
     _property_accessor_suffix,
     normalize_repo_rel_posix,
 )
-from agentic_test.core.models import SymbolContract
+from agentic_test.core.models import SymbolContract, SymbolType
 
 DEFAULT_MAX_PRIVATE_HOPS = 2
 DEFAULT_MAX_UPSTREAM_DEPENDENTS = 15
@@ -551,6 +551,12 @@ class StaticDependencyGraph:
                             return first
             return None
 
+        def _is_class_symbol(qualname: Optional[str]) -> bool:
+            if not qualname:
+                return False
+            sym = self._symbols_by_qualname.get(qualname)
+            return sym is not None and sym.symbol_type == SymbolType.CLASS
+
         # Pre-seed self_attr_types from enclosing class __init__ (WP-11.9a)
         if enclosing_class is not None:
             init_qn = f"{enclosing_class}.__init__"
@@ -563,7 +569,8 @@ class StaticDependencyGraph:
                     if isinstance(bnode, ast.Assign) and isinstance(bnode.value, ast.Call):
                         call_chain = _extract_attr_chain(bnode.value.func)
                         cls_target = _resolve_chain(call_chain) if call_chain else None
-                        if cls_target and cls_target in self._symbols_by_qualname:
+                        if _is_class_symbol(cls_target):
+                            assert cls_target is not None
                             for tgt in bnode.targets:
                                 if (
                                     isinstance(tgt, ast.Attribute)
@@ -582,7 +589,8 @@ class StaticDependencyGraph:
                             if not cls_target and isinstance(bnode.value, ast.Call):
                                 call_chain = _extract_attr_chain(bnode.value.func)
                                 cls_target = _resolve_chain(call_chain) if call_chain else None
-                            if cls_target and cls_target in self._symbols_by_qualname:
+                            if _is_class_symbol(cls_target):
+                                assert cls_target is not None
                                 self_attr_types[bnode.target.attr] = cls_target
 
         # Class base classes, decorators, and class-level expressions (WP-11.8: stop at child defs/classes)
@@ -633,13 +641,37 @@ class StaticDependencyGraph:
                 all_args.append(node.args.vararg)
             if node.args.kwarg is not None:
                 all_args.append(node.args.kwarg)
+            def _scan_expr_calls(expr: Optional[ast.AST]) -> None:
+                if expr is None:
+                    return
+                for sub in ast.walk(expr):
+                    if isinstance(sub, ast.Call) and not _is_dynamic_call(sub):
+                        chain = _extract_attr_chain(sub.func)
+                        resolved = _resolve_chain(chain) if chain else None
+                        if resolved is not None:
+                            targets.add(resolved)
+                    elif isinstance(sub, (ast.Name, ast.Attribute)):
+                        chain = _extract_attr_chain(sub)
+                        resolved = _resolve_chain(chain) if chain else None
+                        if resolved is not None:
+                            targets.add(resolved)
+
+            # WP-11.8 follow-up: Scan function/method decorators and positional/kw-only defaults
+            for dec in node.decorator_list:
+                _scan_expr_calls(dec)
+            for default_expr in node.args.defaults:
+                _scan_expr_calls(default_expr)
+            for kw_default_expr in node.args.kw_defaults:
+                _scan_expr_calls(kw_default_expr)
+
             for arg in all_args:
                 _scan_annotation(arg.annotation)
                 # WP-11.9a: bind parameter name to annotated internal class
                 ann_chain = _extract_annotated_class_name(arg.annotation)
                 if ann_chain is not None:
                     resolved_cls = _resolve_chain(ann_chain)
-                    if resolved_cls is not None and resolved_cls in self._symbols_by_qualname:
+                    if _is_class_symbol(resolved_cls):
+                        assert resolved_cls is not None
                         local_var_types[arg.arg] = resolved_cls
             _scan_annotation(node.returns)
 
@@ -647,12 +679,13 @@ class StaticDependencyGraph:
             # while stopping at nested ClassDef boundaries so `self` never leaks across classes.
             body_nodes = _iter_scoped_body_nodes(node.body, stop_at_classes=True)
 
-            # WP-11.9a: Collect direct local constructor/annotated assignments
+            # WP-11.9a: Collect direct local constructor/annotated assignments (SymbolType.CLASS only)
             for sub in body_nodes:
                 if isinstance(sub, ast.Assign) and isinstance(sub.value, ast.Call):
                     call_chain = _extract_attr_chain(sub.value.func)
                     cls_target = _resolve_chain(call_chain) if call_chain else None
-                    if cls_target and cls_target in self._symbols_by_qualname:
+                    if _is_class_symbol(cls_target):
+                        assert cls_target is not None
                         for tgt in sub.targets:
                             if isinstance(tgt, ast.Name):
                                 local_var_types[tgt.id] = cls_target
@@ -668,7 +701,8 @@ class StaticDependencyGraph:
                     if not cls_target and isinstance(sub.value, ast.Call):
                         call_chain = _extract_attr_chain(sub.value.func)
                         cls_target = _resolve_chain(call_chain) if call_chain else None
-                    if cls_target and cls_target in self._symbols_by_qualname:
+                    if _is_class_symbol(cls_target):
+                        assert cls_target is not None
                         if isinstance(sub.target, ast.Name):
                             local_var_types[sub.target.id] = cls_target
                         elif (

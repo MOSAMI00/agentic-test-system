@@ -549,3 +549,150 @@ def test_wp11_9b_and_10_test_imports_legacy_checkpoint_and_single_read(
     loaded = sq_repo.get_latest_checkpoint("run-legacy-wp11")
     assert loaded is not None and loaded.state.snapshot is not None
     assert loaded.state.snapshot.test_imports == ()
+
+
+def test_wp11_followup_a_class_init_summary_with_square_brackets(tmp_path: Path) -> None:
+    """WP-11.5 follow-up: trailing [__init__(...)] with list[int], Optional[str], [] default."""
+    repo_dir = tmp_path / "wp11_fu_a"
+    (repo_dir / "src").mkdir(parents=True)
+    mod = repo_dir / "src" / "svc.py"
+    mod.write_text(
+        "from typing import Optional\n\n"
+        "class Base:\n    pass\n\n"
+        "class OtherBase:\n    pass\n\n"
+        "class Service(Base):\n"
+        "    def __init__(\n"
+        "        self,\n"
+        "        items: list[int] = [],\n"
+        "        label: Optional[str] = None,\n"
+        "    ) -> None:\n"
+        "        self.items = items\n"
+        "        self.label = label\n",
+        encoding="utf-8",
+    )
+    repo = Repo.init(repo_dir)
+    repo.index.add(["src/svc.py"])
+    base_sha = repo.index.commit("Init").hexsha
+
+    # Edit only __init__ default/annotation inside bracketed summary
+    mod.write_text(
+        "from typing import Optional\n\n"
+        "class Base:\n    pass\n\n"
+        "class OtherBase:\n    pass\n\n"
+        "class Service(Base):\n"
+        "    def __init__(\n"
+        "        self,\n"
+        "        items: list[str] = [],\n"
+        "        label: Optional[str] = 'x',\n"
+        "    ) -> None:\n"
+        "        self.items = items\n"
+        "        self.label = label\n",
+        encoding="utf-8",
+    )
+    snap_init = AnalysisService().analyze(repo_dir, base_commit=base_sha)
+    assert "svc.Service.__init__" in {s.qualified_name for s in snap_init.affected_symbols}
+    assert "svc.Service" not in {s.qualified_name for s in snap_init.affected_symbols}
+    assert "svc.Service" not in {c.qualified_name for c in snap_init.contract_changes}
+    cls_sym = next(s for s in snap_init.all_symbols if s.qualified_name == "svc.Service")
+    assert "[__init__(self, items: list[str]=[], label: Optional[str]='x')]" in cls_sym.signature
+
+    # Base-class change still promotes CLASS and records ContractChange
+    mod.write_text(
+        "from typing import Optional\n\n"
+        "class Base:\n    pass\n\n"
+        "class OtherBase:\n    pass\n\n"
+        "class Service(OtherBase):\n"
+        "    def __init__(\n"
+        "        self,\n"
+        "        items: list[int] = [],\n"
+        "        label: Optional[str] = None,\n"
+        "    ) -> None:\n"
+        "        self.items = items\n"
+        "        self.label = label\n",
+        encoding="utf-8",
+    )
+    snap_base = AnalysisService().analyze(repo_dir, base_commit=base_sha)
+    assert "svc.Service" in {s.qualified_name for s in snap_base.affected_symbols}
+    assert "svc.Service" in {c.qualified_name for c in snap_base.contract_changes}
+
+
+def test_wp11_followup_b_func_method_decorators_and_defaults(tmp_path: Path) -> None:
+    """WP-11.8 follow-up: FunctionDef & AsyncFunctionDef decorators and defaults tracked without CLASS leak."""
+    code = (
+        "def dec_factory(tag: str):\n    return lambda fn: fn\n\n"
+        "def default_pos() -> int:\n    return 1\n\n"
+        "def default_kw() -> int:\n    return 2\n\n"
+        "@dec_factory('sync')\n"
+        "def sync_fn(a: int = default_pos(), *, b: int = default_kw()) -> int:\n"
+        "    return a + b\n\n"
+        "class Runner:\n"
+        "    @dec_factory('async')\n"
+        "    async def run(self, a: int = default_pos(), *, b: int = default_kw()) -> int:\n"
+        "        return a + b\n"
+    )
+    syms = [
+        SymbolContract(qualified_name="m.dec_factory", symbol_type=SymbolType.FUNCTION, file_path=Path("src/m.py"), line_range=(1, 2), signature="def dec_factory(tag: str)"),
+        SymbolContract(qualified_name="m.default_pos", symbol_type=SymbolType.FUNCTION, file_path=Path("src/m.py"), line_range=(4, 5), signature="def default_pos() -> int"),
+        SymbolContract(qualified_name="m.default_kw", symbol_type=SymbolType.FUNCTION, file_path=Path("src/m.py"), line_range=(7, 8), signature="def default_kw() -> int"),
+        SymbolContract(qualified_name="m.sync_fn", symbol_type=SymbolType.FUNCTION, file_path=Path("src/m.py"), line_range=(10, 12), signature="def sync_fn(a: int=..., *, b: int=...) -> int"),
+        SymbolContract(qualified_name="m.Runner", symbol_type=SymbolType.CLASS, file_path=Path("src/m.py"), line_range=(14, 17), signature="class Runner"),
+        SymbolContract(qualified_name="m.Runner.run", symbol_type=SymbolType.METHOD, file_path=Path("src/m.py"), line_range=(15, 17), signature="async def run(self, a: int=..., *, b: int=...) -> int"),
+    ]
+    g = StaticDependencyGraph(syms, {"src/m.py": code}, tmp_path)
+    sync_deps = "\n".join(g.get_dependencies("m.sync_fn"))
+    assert "m.dec_factory" in sync_deps
+    assert "m.default_pos" in sync_deps
+    assert "m.default_kw" in sync_deps
+
+    async_deps = "\n".join(g.get_dependencies("m.Runner.run"))
+    assert "m.dec_factory" in async_deps
+    assert "m.default_pos" in async_deps
+    assert "m.default_kw" in async_deps
+
+    # Method decorator/default dependencies must NOT leak into enclosing CLASS
+    runner_deps = "\n".join(g.get_dependencies("m.Runner"))
+    assert "m.dec_factory" not in runner_deps
+    assert "m.default_pos" not in runner_deps
+    assert "m.default_kw" not in runner_deps
+
+
+def test_wp11_followup_c_constructor_inference_requires_class_symbol(tmp_path: Path) -> None:
+    """WP-11.9a follow-up: factory function calls never infer receiver type; genuine classes still do."""
+    code = (
+        "def build_dict() -> dict[str, int]:\n"
+        "    return {}\n\n"
+        "class RealHelper:\n"
+        "    def ping(self) -> int:\n"
+        "        return 1\n\n"
+        "class Holder:\n"
+        "    def __init__(self) -> None:\n"
+        "        self.cache = build_dict()\n"
+        "        self.helper = RealHelper()\n\n"
+        "    def read_cache(self) -> int:\n"
+        "        return self.cache.get('k', 0)\n\n"
+        "    def use_helper(self) -> int:\n"
+        "        return self.helper.ping()\n"
+    )
+    syms = [
+        SymbolContract(qualified_name="m.build_dict", symbol_type=SymbolType.FUNCTION, file_path=Path("src/m.py"), line_range=(1, 2), signature="def build_dict() -> dict[str, int]"),
+        SymbolContract(qualified_name="m.RealHelper", symbol_type=SymbolType.CLASS, file_path=Path("src/m.py"), line_range=(4, 6), signature="class RealHelper"),
+        SymbolContract(qualified_name="m.RealHelper.ping", symbol_type=SymbolType.METHOD, file_path=Path("src/m.py"), line_range=(5, 6), signature="def ping(self) -> int"),
+        SymbolContract(qualified_name="m.Holder", symbol_type=SymbolType.CLASS, file_path=Path("src/m.py"), line_range=(8, 17), signature="class Holder"),
+        SymbolContract(qualified_name="m.Holder.__init__", symbol_type=SymbolType.METHOD, file_path=Path("src/m.py"), line_range=(9, 11), signature="def __init__(self) -> None"),
+        SymbolContract(qualified_name="m.Holder.read_cache", symbol_type=SymbolType.METHOD, file_path=Path("src/m.py"), line_range=(13, 14), signature="def read_cache(self) -> int"),
+        SymbolContract(qualified_name="m.Holder.use_helper", symbol_type=SymbolType.METHOD, file_path=Path("src/m.py"), line_range=(16, 17), signature="def use_helper(self) -> int"),
+    ]
+    g = StaticDependencyGraph(syms, {"src/m.py": code}, tmp_path)
+
+    # __init__ retains its direct dependency on build_dict
+    assert any("m.build_dict" in d for d in g.get_dependencies("m.Holder.__init__"))
+    # read_cache calling self.cache.get(...) must NOT add spurious forward or reverse edge to build_dict
+    assert all("m.build_dict" not in d for d in g.get_dependencies("m.Holder.read_cache"))
+    build_dict_upstream = {s.qualified_name for s in g.resolve_upstream_impact([syms[0]], [])}
+    assert "m.Holder.__init__" in build_dict_upstream
+    assert "m.Holder.read_cache" not in build_dict_upstream
+
+    # Positive control: genuine class constructor assignment resolves receiver-method edge
+    assert any("m.RealHelper.ping" in d for d in g.get_dependencies("m.Holder.use_helper"))
+    ping_upstream = {s.qualified_name for s in g.resolve_upstream_impact([syms[2]], [])}
+    assert "m.Holder.use_helper" in ping_upstream
