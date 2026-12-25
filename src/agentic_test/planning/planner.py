@@ -19,9 +19,11 @@ import uuid
 
 from agentic_test.core.models import (
     BaselineCoverageMap,
+    ChangeType,
     ExecutionPlan,
     RepositorySnapshot,
     SymbolContract,
+    SymbolType,
     WorkflowRoute,
 )
 from agentic_test.planning.rules import (
@@ -136,6 +138,64 @@ def _extract_test_file_from_run_context(
     return _canonical_rel_posix(test_file_str, repo_root_posix=repo_root_posix)
 
 
+def _derive_module_name_from_path(
+    file_path: Path,
+    source_roots: Sequence[Path],
+    repo_root_posix: Optional[str] = None,
+) -> Optional[str]:
+    """Pure in-memory Python module name derivation from a repository-relative path (PL-02, PL-09)."""
+    norm = _canonical_rel_posix(file_path.as_posix(), repo_root_posix=repo_root_posix)
+    if norm is None or not (norm.endswith(".py") or norm.endswith(".pyi")):
+        return None
+    parts = norm.split("/")
+    best_prefix_len = 0
+    for root in source_roots:
+        r_str = _canonical_rel_posix(root.as_posix(), repo_root_posix=repo_root_posix)
+        if not r_str:
+            continue
+        r_parts = r_str.split("/")
+        if len(parts) > len(r_parts) and parts[: len(r_parts)] == r_parts:
+            if len(r_parts) > best_prefix_len:
+                best_prefix_len = len(r_parts)
+    if best_prefix_len:
+        parts = parts[best_prefix_len:]
+    if not parts:
+        return None
+    last = parts[-1]
+    if last in ("__init__.py", "__init__.pyi"):
+        parts = parts[:-1]
+        if not parts:
+            return None
+        return ".".join(parts)
+    stem = last[:-4] if last.endswith(".pyi") else last[:-3]
+    if not stem:
+        return None
+    return ".".join([*parts[:-1], stem])
+
+
+def _is_test_file_path(norm_path: str) -> bool:
+    name = norm_path.rsplit("/", 1)[-1]
+    return name.startswith("test_") or name.endswith("_test.py")
+
+
+def _qualified_import_targets_for_symbol(sym: SymbolContract) -> Set[str]:
+    """
+    Exact qualified import targets for a deleted or contract-changed symbol (PL-02, PL-09).
+    Never emits bare symbol basenames.
+    """
+    targets: Set[str] = set()
+    qname = sym.qualified_name
+    if "." in qname:
+        targets.add(qname)
+        if sym.symbol_type == SymbolType.METHOD:
+            enclosing = qname.rsplit(".", 1)[0]
+            if "." in enclosing:
+                targets.add(enclosing)
+    elif sym.symbol_type == SymbolType.MODULE and qname:
+        targets.add(qname)
+    return targets
+
+
 class ExecutionPlanner:
     """
     Deterministic planning and decision routing gate.
@@ -220,11 +280,17 @@ class ExecutionPlanner:
         if bootstrap:
             all_actionable_symbols: List[SymbolContract] = list(snapshot.all_symbols)
         else:
+            # PL-02: NEVER match deleted_symbols historical line numbers against current-tree coverage.
             all_actionable_symbols = (
                 list(snapshot.affected_symbols)
-                + list(snapshot.deleted_symbols)
                 + list(snapshot.indirect_affected_symbols)
             )
+
+        test_path_index = _build_test_path_index(
+            snapshot.existing_test_files,
+            snapshot.project_layout.source_roots,
+            repo_root_posix=repo_root_posix,
+        )
 
         # Match dynamic '|run' contexts strictly against executable body lines [body_start_line, end_line]
         # PL-08: fall back to line_range[0] when body_start_line is None (strict '|run'-only rule preserved).
@@ -249,12 +315,6 @@ class ExecutionPlanner:
                 )
                 for norm_file, line_map in cov_by_file_merged.items()
             }
-
-            test_path_index = _build_test_path_index(
-                snapshot.existing_test_files,
-                snapshot.project_layout.source_roots,
-                repo_root_posix=repo_root_posix,
-            )
 
             for sym in all_actionable_symbols:
                 body_start = sym.body_start_line if sym.body_start_line is not None else sym.line_range[0]
@@ -297,6 +357,104 @@ class ExecutionPlanner:
                             else:
                                 rejected_unmatched_keys.add(extracted_key)
 
+        is_fast_static_exit = (not bootstrap) and (
+            len(snapshot.diff_hunks) == 0 or are_all_hunks_non_code(snapshot.diff_hunks)
+        )
+
+        # PL-02 & PL-09: Static import-based regression-test selection.
+        # STRICTLY regression selection evidence — NEVER added to positively_associated_symbols.
+        deleted_import_tests_by_sym: Dict[str, Set[Path]] = defaultdict(set)
+        extra_import_selected_tests: Set[Path] = set()
+        if not bootstrap and not is_fast_static_exit and snapshot.test_imports:
+            surviving_affected_names = {s.qualified_name for s in snapshot.affected_symbols}
+
+            # Map each deleted symbol to its exact qualified import targets (PL-02).
+            deleted_sym_targets: Dict[str, Set[str]] = {}
+            deleted_module_targets: Set[str] = set()
+            for sym in snapshot.deleted_symbols:
+                if sym.qualified_name in surviving_affected_names:
+                    continue
+                tset = _qualified_import_targets_for_symbol(sym)
+                if tset:
+                    deleted_sym_targets[sym.qualified_name] = tset
+            for hunk in snapshot.diff_hunks:
+                if hunk.change_type == ChangeType.DELETED:
+                    del_mod = _derive_module_name_from_path(
+                        hunk.file_path,
+                        snapshot.project_layout.source_roots,
+                        repo_root_posix=repo_root_posix,
+                    )
+                    if del_mod:
+                        deleted_module_targets.add(del_mod)
+
+            # Non-body-only contract changes (PL-09): retain caller tests even with 0 |run lines.
+            contract_change_targets: Set[str] = set()
+            non_body_changed_names = {
+                cc.qualified_name for cc in snapshot.contract_changes if not cc.is_body_only
+            }
+            if non_body_changed_names:
+                for sym in snapshot.affected_symbols:
+                    if sym.qualified_name in non_body_changed_names:
+                        contract_change_targets.update(_qualified_import_targets_for_symbol(sym))
+                for qname in non_body_changed_names:
+                    if "." in qname:
+                        contract_change_targets.add(qname)
+
+            # Module-level constant / non-callable edits (PL-09):
+            # when affected_symbols == () and deleted_symbols == (), schedule tests importing
+            # any modified non-test Python module.
+            module_edit_targets: Set[str] = set()
+            if len(snapshot.affected_symbols) == 0 and len(snapshot.deleted_symbols) == 0:
+                for hunk in snapshot.diff_hunks:
+                    norm_hunk = _canonical_rel_posix(
+                        hunk.file_path.as_posix(),
+                        repo_root_posix=repo_root_posix,
+                    )
+                    if norm_hunk is None or _is_test_file_path(norm_hunk):
+                        continue
+                    mod_name = _derive_module_name_from_path(
+                        hunk.file_path,
+                        snapshot.project_layout.source_roots,
+                        repo_root_posix=repo_root_posix,
+                    )
+                    if mod_name:
+                        module_edit_targets.add(mod_name)
+
+            any_deleted_targets = (
+                bool(deleted_sym_targets) or bool(deleted_module_targets)
+            )
+            if any_deleted_targets or contract_change_targets or module_edit_targets:
+                for import_entry in snapshot.test_imports:
+                    extracted_key = _canonical_rel_posix(
+                        import_entry.test_file.as_posix(),
+                        repo_root_posix=repo_root_posix,
+                    )
+                    if extracted_key is None:
+                        continue
+                    matches = test_path_index.get(extracted_key, set())
+                    if len(matches) == 1:
+                        canonical_test_path = next(iter(matches))
+                        norm_match = _canonical_rel_posix(
+                            canonical_test_path.as_posix(),
+                            repo_root_posix=repo_root_posix,
+                        )
+                        if norm_match in ignored_set:
+                            continue
+                        imported_set = set(import_entry.imported_targets)
+                        for del_qname, del_targets in deleted_sym_targets.items():
+                            if imported_set & del_targets:
+                                deleted_import_tests_by_sym[del_qname].add(canonical_test_path)
+                        if deleted_module_targets and (imported_set & deleted_module_targets):
+                            extra_import_selected_tests.add(canonical_test_path)
+                        if contract_change_targets and (imported_set & contract_change_targets):
+                            extra_import_selected_tests.add(canonical_test_path)
+                        if module_edit_targets and (imported_set & module_edit_targets):
+                            extra_import_selected_tests.add(canonical_test_path)
+                    elif len(matches) > 1:
+                        rejected_ambiguous_keys.add(extracted_key)
+                    else:
+                        rejected_unmatched_keys.add(extracted_key)
+
         # Evaluate rules: dedicated independent evaluation for bootstrap vs standard diff precedence
         if bootstrap:
             decision = evaluate_bootstrap_rules(
@@ -306,11 +464,21 @@ class ExecutionPlanner:
                 max_bootstrap_targets=max_targets,
             )
         else:
+            # Keep positively_associated_symbols strictly |run-only; pass deleted-symbol
+            # import matches in a separate evaluation set solely for deleted-callable routing/rationale.
+            eval_positive = set(positively_associated_symbols)
+            eval_symbol_to_tests: Dict[str, Set[Path]] = {
+                k: set(v) for k, v in symbol_to_test_files.items()
+            }
+            for del_qname, del_tests in deleted_import_tests_by_sym.items():
+                eval_positive.add(del_qname)
+                eval_symbol_to_tests.setdefault(del_qname, set()).update(del_tests)
+
             decision = evaluate_precedence_rules(
                 diff_hunks=snapshot.diff_hunks,
                 affected_symbols=snapshot.affected_symbols,
-                positively_associated_symbols=positively_associated_symbols,
-                symbol_to_test_files=symbol_to_test_files,
+                positively_associated_symbols=eval_positive,
+                symbol_to_test_files=eval_symbol_to_tests,
                 deleted_symbols=snapshot.deleted_symbols,
                 modified_test_files=filtered_modified_test_files,
                 indirect_affected_symbols=snapshot.indirect_affected_symbols,
@@ -322,9 +490,18 @@ class ExecutionPlanner:
         route = decision.route
         existing_tests_to_run = decision.existing_tests_to_run
         rationale = decision.rationale
-        is_fast_static_exit = (not bootstrap) and (
-            len(snapshot.diff_hunks) == 0 or are_all_hunks_non_code(snapshot.diff_hunks)
-        )
+
+        if extra_import_selected_tests:
+            existing_tests_to_run = tuple(
+                sorted(
+                    set(existing_tests_to_run) | extra_import_selected_tests,
+                    key=lambda p: p.as_posix(),
+                )
+            )
+            rationale = (
+                f"{rationale} [static test_imports selected {len(extra_import_selected_tests)} "
+                f"regression test file(s); not treated as execution coverage]"
+            )
 
         if baseline_unusable and not is_fast_static_exit:
             assert baseline_coverage is not None

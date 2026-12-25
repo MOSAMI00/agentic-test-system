@@ -22,6 +22,7 @@ from agentic_test.core.models import (
     RepositorySnapshot,
     SymbolContract,
     SymbolType,
+    TestFileImports,
     WorkflowRoute,
 )
 from agentic_test.planning.planner import ExecutionPlanner
@@ -126,6 +127,7 @@ def _make_snapshot(
     source_tree_hash: str = "a" * 64,
     deleted_symbols: Tuple[SymbolContract, ...] = (),
     all_symbols: Tuple[SymbolContract, ...] = (),
+    test_imports: Tuple[TestFileImports, ...] = (),
 ) -> RepositorySnapshot:
     """Helper to create a validated RepositorySnapshot."""
     for tf in existing_test_files:
@@ -149,6 +151,7 @@ def _make_snapshot(
         deleted_symbols=deleted_symbols,
         syntax_errors=(),
         all_symbols=all_symbols,
+        test_imports=test_imports,
     )
 
 
@@ -820,6 +823,7 @@ def test_planner_routes_covered_deleted_callable_to_docker_execution(tmp_path: P
         affected_symbols=(),
         deleted_symbols=(sym_deleted,),
         existing_test_files=(test_file_mul,),
+        test_imports=(TestFileImports(test_file=test_file_mul, imported_targets=("calc.mul",)),),
     )
     plan = planner.plan(snapshot, baseline_coverage=_baseline_cov_from_associations(snapshot, _cov_assocs))
 
@@ -873,6 +877,7 @@ def test_planner_mixed_deleted_covered_and_surviving_uncovered_symbols(tmp_path:
         affected_symbols=(sym_uncovered,),
         deleted_symbols=(sym_deleted,),
         existing_test_files=(test_file_mul,),
+        test_imports=(TestFileImports(test_file=test_file_mul, imported_targets=("calc.mul",)),),
     )
     plan = planner.plan(snapshot, baseline_coverage=_baseline_cov_from_associations(snapshot, _cov_assocs))
 
@@ -935,6 +940,7 @@ def test_planner_mixed_deleted_covered_and_surviving_covered_symbols(tmp_path: P
         affected_symbols=(sym_add,),
         deleted_symbols=(sym_deleted,),
         existing_test_files=(test_add, test_mul),
+        test_imports=(TestFileImports(test_file=test_mul, imported_targets=("calc.mul",)),),
     )
     plan = planner.plan(snapshot, baseline_coverage=_baseline_cov_from_associations(snapshot, _cov_assocs))
 
