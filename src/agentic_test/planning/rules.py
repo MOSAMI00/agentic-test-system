@@ -136,6 +136,32 @@ def _deduplicate_symbol_contracts(
     return tuple(unique_symbols), conflicting_names
 
 
+def _is_direct_child_method(cls_sym: SymbolContract, other: SymbolContract) -> bool:
+    """
+    Returns True if `other` is a direct child METHOD of `cls_sym` in the same
+    canonical repository-relative file (PL-06).
+
+    A direct suffix is either:
+    - exactly one further segment (e.g. 'Outer.run'), or
+    - a literal property accessor '<name>.getter', '<name>.setter', or '<name>.deleter'.
+    Nested class methods such as 'Outer.Inner.m' are never direct children of 'Outer'.
+    """
+    if other.symbol_type != SymbolType.METHOD:
+        return False
+    if _canonical_symbol_file_posix(cls_sym.file_path) != _canonical_symbol_file_posix(other.file_path):
+        return False
+    prefix = f"{cls_sym.qualified_name}."
+    if not other.qualified_name.startswith(prefix):
+        return False
+    suffix = other.qualified_name[len(prefix):]
+    parts = suffix.split(".")
+    if len(parts) == 1:
+        return bool(parts[0])
+    if len(parts) == 2:
+        return bool(parts[0]) and parts[1] in ("getter", "setter", "deleter")
+    return False
+
+
 def _append_conflict_note(rationale: str, conflicting_names: Sequence[str]) -> str:
     if not conflicting_names:
         return rationale
@@ -327,8 +353,29 @@ def evaluate_precedence_rules(
             existing_tests_to_run=(),
         )
 
-    # Rule P3: All surviving affected symbols covered by existing tests
-    if len(surviving_uncovered) == 0:
+    # PL-06 (OD-10 = A): In Diff mode, skip an uncovered CLASS whenever any direct child METHOD
+    # of the same canonical file is in dedup_affected (applied after WP-04 exact deduplication).
+    diff_classes_with_methods: Set[Tuple[str, str]] = set()
+    for sym in dedup_affected:
+        if sym.symbol_type == SymbolType.CLASS and any(
+            _is_direct_child_method(sym, other) for other in dedup_affected
+        ):
+            diff_classes_with_methods.add(
+                (sym.qualified_name, _canonical_symbol_file_posix(sym.file_path))
+            )
+
+    effective_uncovered = [
+        sym
+        for sym in surviving_uncovered
+        if not (
+            sym.symbol_type == SymbolType.CLASS
+            and (sym.qualified_name, _canonical_symbol_file_posix(sym.file_path))
+            in diff_classes_with_methods
+        )
+    ]
+
+    # Rule P3: All surviving affected symbols covered (or uncovered CLASS suppressed under OD-10 = A)
+    if len(effective_uncovered) == 0:
         tests_to_run_p3: Set[Path] = set(modified_test_set) | indirect_covered_tests
         for sym in surviving_covered:
             tests_to_run_p3.update(symbol_to_test_files.get(sym.qualified_name, set()))
@@ -353,7 +400,7 @@ def evaluate_precedence_rules(
     # Rule P4: At least one surviving affected symbol lacks positive static test association
     # Target symbols: ONLY surviving uncovered affected symbols, ordered structurally.
     # Deleted symbols and indirect upstream callers are strictly excluded from target_symbols (INV-03 / Constraint 7).
-    ordered_target_symbols = order_symbols_structurally(surviving_uncovered)
+    ordered_target_symbols = order_symbols_structurally(effective_uncovered)
 
     regression_tests: Set[Path] = set(modified_test_set) | indirect_covered_tests
     for sym in surviving_covered:
@@ -363,11 +410,11 @@ def evaluate_precedence_rules(
 
     if len(deleted_covered) > 0:
         p4_rationale = (
-            f"Uncovered affected symbols detected: test generation required for {len(surviving_uncovered)} of "
+            f"Uncovered affected symbols detected: test generation required for {len(effective_uncovered)} of "
             f"{len(dedup_affected)} symbols; {len(deleted_covered)} deleted symbol(s) included in regression tests"
         )
     else:
-        p4_rationale = f"Uncovered affected symbols detected: test generation required for {len(surviving_uncovered)} of {len(dedup_affected)} symbols"
+        p4_rationale = f"Uncovered affected symbols detected: test generation required for {len(effective_uncovered)} of {len(dedup_affected)} symbols"
 
     return RoutingDecision(
         route=WorkflowRoute.ROUTE_TO_TEST_GENERATION,
@@ -415,21 +462,25 @@ def evaluate_bootstrap_rules(
             existing_tests_to_run=(),
         )
 
-    # A-05a: Avoid redundantly targeting enclosing CLASS symbols when child methods exist
-    classes_with_methods: Set[str] = set()
+    # PL-06 / A-05a: Avoid redundantly targeting enclosing CLASS symbols when direct child methods
+    # exist in the same canonical file (applied before sorting and max_bootstrap_targets slicing).
+    classes_with_methods: Set[Tuple[str, str]] = set()
     for sym in dedup_all:
-        if sym.symbol_type == SymbolType.CLASS:
-            prefix = f"{sym.qualified_name}."
-            if any(
-                other.symbol_type == SymbolType.METHOD and other.qualified_name.startswith(prefix)
-                for other in dedup_all
-            ):
-                classes_with_methods.add(sym.qualified_name)
+        if sym.symbol_type == SymbolType.CLASS and any(
+            _is_direct_child_method(sym, other) for other in dedup_all
+        ):
+            classes_with_methods.add(
+                (sym.qualified_name, _canonical_symbol_file_posix(sym.file_path))
+            )
 
     covered: List[SymbolContract] = []
     uncovered: List[SymbolContract] = []
     for sym in dedup_all:
-        if sym.symbol_type == SymbolType.CLASS and sym.qualified_name in classes_with_methods:
+        if (
+            sym.symbol_type == SymbolType.CLASS
+            and (sym.qualified_name, _canonical_symbol_file_posix(sym.file_path))
+            in classes_with_methods
+        ):
             continue
         if sym.qualified_name in positively_associated_symbols:
             covered.append(sym)

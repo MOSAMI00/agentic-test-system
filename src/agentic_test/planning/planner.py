@@ -330,8 +330,32 @@ class ExecutionPlanner:
                 if not matched_line_contexts:
                     continue
 
+                # PL-06: Exclude same-file child method / nested class spans strictly inside
+                # a CLASS symbol's line_range so child '|run' lines never cover the parent CLASS.
+                child_spans: List[Tuple[int, int]] = []
+                if sym.symbol_type == SymbolType.CLASS:
+                    sym_norm_file = _canonical_rel_posix(
+                        sym.file_path.as_posix(),
+                        repo_root_posix=repo_root_posix,
+                    )
+                    cls_prefix = f"{sym.qualified_name}."
+                    for other in all_actionable_symbols:
+                        if other is sym:
+                            continue
+                        if not other.qualified_name.startswith(cls_prefix):
+                            continue
+                        other_norm_file = _canonical_rel_posix(
+                            other.file_path.as_posix(),
+                            repo_root_posix=repo_root_posix,
+                        )
+                        if sym_norm_file is not None and other_norm_file == sym_norm_file:
+                            if sym.line_range[0] <= other.line_range[0] and other.line_range[1] <= sym.line_range[1]:
+                                child_spans.append(other.line_range)
+
                 for line_no, ctxs in matched_line_contexts:
                     if body_start <= line_no <= body_end:
+                        if child_spans and any(cs <= line_no <= ce for cs, ce in child_spans):
+                            continue
                         for ctx in ctxs:
                             extracted_key = _extract_test_file_from_run_context(
                                 ctx,
