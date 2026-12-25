@@ -7,7 +7,8 @@ Pure Python logic enforcing INV-03 (Zero-LLM Gate).
 import hashlib
 import json
 from pathlib import Path
-from typing import Collection, Dict, FrozenSet, List, Sequence, Set, Tuple
+import posixpath
+from typing import Collection, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 from agentic_test.core.models import (
     DiffHunk,
@@ -79,6 +80,69 @@ def symbol_sort_key(s: SymbolContract) -> Tuple[int, str, int, str]:
         s.file_path.as_posix(),
         s.line_range[0],
         s.qualified_name,
+    )
+
+
+def _canonical_symbol_file_posix(path: Path) -> str:
+    """Pure WP-02-compatible canonical POSIX path string for SymbolContract deduplication (PL-17)."""
+    s = path.as_posix().replace("\\", "/").strip()
+    while "//" in s:
+        s = s.replace("//", "/")
+    if s.startswith("/workspace/src/"):
+        s = s[len("/workspace/src/"):]
+    return posixpath.normpath(s) if s else ""
+
+
+def _symbol_contract_dedup_key(
+    sym: SymbolContract,
+) -> Tuple[str, str, SymbolType, Tuple[int, int], str, Optional[int]]:
+    """
+    Exact-duplicate identity key (PL-17):
+    (qualified_name, canonical_file_path, symbol_type, line_range, signature, body_start_line).
+    """
+    return (
+        sym.qualified_name,
+        _canonical_symbol_file_posix(sym.file_path),
+        sym.symbol_type,
+        sym.line_range,
+        sym.signature,
+        sym.body_start_line,
+    )
+
+
+def _deduplicate_symbol_contracts(
+    symbols: Sequence[SymbolContract],
+) -> Tuple[Tuple[SymbolContract, ...], Tuple[str, ...]]:
+    """
+    Collapses exact duplicate SymbolContract entries deterministically (PL-17).
+    Under OD-09 = B, keeps conflicting entries (same qualified_name, differing
+    structural fields) separately targetable and returns sorted conflicting qualified names.
+    """
+    seen_keys: Set[Tuple[str, str, SymbolType, Tuple[int, int], str, Optional[int]]] = set()
+    keys_by_qname: Dict[str, Set[Tuple[str, str, SymbolType, Tuple[int, int], str, Optional[int]]]] = {}
+    unique_symbols: List[SymbolContract] = []
+
+    for sym in symbols:
+        key = _symbol_contract_dedup_key(sym)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        unique_symbols.append(sym)
+        keys_by_qname.setdefault(sym.qualified_name, set()).add(key)
+
+    conflicting_names = tuple(
+        sorted(qname for qname, keys in keys_by_qname.items() if len(keys) > 1)
+    )
+    return tuple(unique_symbols), conflicting_names
+
+
+def _append_conflict_note(rationale: str, conflicting_names: Sequence[str]) -> str:
+    if not conflicting_names:
+        return rationale
+    joined = ", ".join(sorted(set(conflicting_names)))
+    return (
+        f"{rationale} [OD-09=B: kept {len(set(conflicting_names))} conflicting symbol contracts "
+        f"separately: {joined}]"
     )
 
 
@@ -174,10 +238,18 @@ def evaluate_precedence_rules(
             existing_tests_to_run=(),
         )
 
+    # PL-17 (OD-09 = B): Deduplicate exact SymbolContract duplicates before partitioning/sorting.
+    # Surviving contracts win over deleted entries sharing the same qualified_name (matches WP-03).
+    dedup_affected, affected_conflicts = _deduplicate_symbol_contracts(affected_symbols)
+    dedup_deleted_raw, deleted_conflicts = _deduplicate_symbol_contracts(deleted_symbols)
+    surviving_qnames = {s.qualified_name for s in dedup_affected}
+    dedup_deleted = tuple(s for s in dedup_deleted_raw if s.qualified_name not in surviving_qnames)
+    all_conflicts = tuple(sorted(set(affected_conflicts) | set(deleted_conflicts)))
+
     # Partition surviving affected symbols into covered vs uncovered
     surviving_covered: List[SymbolContract] = []
     surviving_uncovered: List[SymbolContract] = []
-    for sym in affected_symbols:
+    for sym in dedup_affected:
         if sym.qualified_name in positively_associated_symbols:
             surviving_covered.append(sym)
         else:
@@ -186,7 +258,7 @@ def evaluate_precedence_rules(
     # Partition deleted symbols into regression (covered) vs unreferenced (uncovered)
     deleted_covered: List[SymbolContract] = []
     deleted_uncovered: List[SymbolContract] = []
-    for sym in deleted_symbols:
+    for sym in dedup_deleted:
         if sym.qualified_name in positively_associated_symbols:
             deleted_covered.append(sym)
         else:
@@ -199,9 +271,9 @@ def evaluate_precedence_rules(
             indirect_covered_tests.update(symbol_to_test_files.get(sym.qualified_name, set()))
 
     # Decision 1 & Deleted Callable handling when zero surviving affected symbols exist
-    if len(affected_symbols) == 0:
+    if len(dedup_affected) == 0:
         # Case A: Neither surviving nor deleted callable symbols exist
-        if len(deleted_symbols) == 0:
+        if len(dedup_deleted) == 0:
             if modified_test_set or indirect_covered_tests:
                 combined_tests = modified_test_set | indirect_covered_tests
                 return RoutingDecision(
@@ -225,7 +297,10 @@ def evaluate_precedence_rules(
 
             return RoutingDecision(
                 route=WorkflowRoute.ROUTE_TO_DOCKER_EXECUTION,
-                rationale=f"Deleted callables detected with positive static test associations: regression execution for {len(deleted_covered)} deleted symbol(s)",
+                rationale=_append_conflict_note(
+                    f"Deleted callables detected with positive static test associations: regression execution for {len(deleted_covered)} deleted symbol(s)",
+                    all_conflicts,
+                ),
                 target_symbols=(),
                 existing_tests_to_run=tuple(sorted(tests_to_run, key=lambda p: p.as_posix())),
             )
@@ -235,13 +310,19 @@ def evaluate_precedence_rules(
             combined_deleted_tests = modified_test_set | indirect_covered_tests
             return RoutingDecision(
                 route=WorkflowRoute.ROUTE_TO_DOCKER_EXECUTION,
-                rationale=f"Deleted callables have no direct associated tests; executing {len(combined_deleted_tests)} modified or upstream regression test file(s)",
+                rationale=_append_conflict_note(
+                    f"Deleted callables have no direct associated tests; executing {len(combined_deleted_tests)} modified or upstream regression test file(s)",
+                    all_conflicts,
+                ),
                 target_symbols=(),
                 existing_tests_to_run=tuple(sorted(combined_deleted_tests, key=lambda p: p.as_posix())),
             )
         return RoutingDecision(
             route=WorkflowRoute.ROUTE_NO_OP,
-            rationale=f"Python modifications contain no surviving affected callable symbols; {len(deleted_uncovered)} deleted symbol(s) have no associated tests (dead-code deletion)",
+            rationale=_append_conflict_note(
+                f"Python modifications contain no surviving affected callable symbols; {len(deleted_uncovered)} deleted symbol(s) have no associated tests (dead-code deletion)",
+                all_conflicts,
+            ),
             target_symbols=(),
             existing_tests_to_run=(),
         )
@@ -256,15 +337,15 @@ def evaluate_precedence_rules(
 
         if len(deleted_covered) > 0:
             p3_rationale = (
-                f"All {len(affected_symbols)} surviving affected symbols possess positive static test associations, "
+                f"All {len(dedup_affected)} surviving affected symbols possess positive static test associations, "
                 f"plus {len(deleted_covered)} deleted symbol(s) with regression tests: regression execution"
             )
         else:
-            p3_rationale = f"All {len(affected_symbols)} affected symbols possess positive static test associations: regression execution"
+            p3_rationale = f"All {len(dedup_affected)} affected symbols possess positive static test associations: regression execution"
 
         return RoutingDecision(
             route=WorkflowRoute.ROUTE_TO_DOCKER_EXECUTION,
-            rationale=p3_rationale,
+            rationale=_append_conflict_note(p3_rationale, all_conflicts),
             target_symbols=(),
             existing_tests_to_run=tuple(sorted(tests_to_run_p3, key=lambda p: p.as_posix())),
         )
@@ -283,14 +364,14 @@ def evaluate_precedence_rules(
     if len(deleted_covered) > 0:
         p4_rationale = (
             f"Uncovered affected symbols detected: test generation required for {len(surviving_uncovered)} of "
-            f"{len(affected_symbols)} symbols; {len(deleted_covered)} deleted symbol(s) included in regression tests"
+            f"{len(dedup_affected)} symbols; {len(deleted_covered)} deleted symbol(s) included in regression tests"
         )
     else:
-        p4_rationale = f"Uncovered affected symbols detected: test generation required for {len(surviving_uncovered)} of {len(affected_symbols)} symbols"
+        p4_rationale = f"Uncovered affected symbols detected: test generation required for {len(surviving_uncovered)} of {len(dedup_affected)} symbols"
 
     return RoutingDecision(
         route=WorkflowRoute.ROUTE_TO_TEST_GENERATION,
-        rationale=p4_rationale,
+        rationale=_append_conflict_note(p4_rationale, all_conflicts),
         target_symbols=ordered_target_symbols,
         existing_tests_to_run=tuple(sorted(regression_tests, key=lambda p: p.as_posix())),
     )
@@ -323,7 +404,10 @@ def evaluate_bootstrap_rules(
             f"max_bootstrap_targets must be a non-bool int >= 1, got {max_bootstrap_targets!r}"
         )
 
-    if len(all_symbols) == 0:
+    # PL-17 (OD-09 = B): Deduplicate exact SymbolContract duplicates BEFORE partitioning, sorting, and capping.
+    dedup_all, all_conflicts = _deduplicate_symbol_contracts(all_symbols)
+
+    if len(dedup_all) == 0:
         return RoutingDecision(
             route=WorkflowRoute.ROUTE_NO_OP,
             rationale="Bootstrap scan found no application symbols in repository",
@@ -333,18 +417,18 @@ def evaluate_bootstrap_rules(
 
     # A-05a: Avoid redundantly targeting enclosing CLASS symbols when child methods exist
     classes_with_methods: Set[str] = set()
-    for sym in all_symbols:
+    for sym in dedup_all:
         if sym.symbol_type == SymbolType.CLASS:
             prefix = f"{sym.qualified_name}."
             if any(
                 other.symbol_type == SymbolType.METHOD and other.qualified_name.startswith(prefix)
-                for other in all_symbols
+                for other in dedup_all
             ):
                 classes_with_methods.add(sym.qualified_name)
 
     covered: List[SymbolContract] = []
     uncovered: List[SymbolContract] = []
-    for sym in all_symbols:
+    for sym in dedup_all:
         if sym.symbol_type == SymbolType.CLASS and sym.qualified_name in classes_with_methods:
             continue
         if sym.qualified_name in positively_associated_symbols:
@@ -355,7 +439,10 @@ def evaluate_bootstrap_rules(
     if len(uncovered) == 0:
         return RoutingDecision(
             route=WorkflowRoute.ROUTE_NO_OP,
-            rationale=f"Bootstrap scan complete: all {len(all_symbols)} application symbols possess positive test associations",
+            rationale=_append_conflict_note(
+                f"Bootstrap scan complete: all {len(dedup_all)} application symbols possess positive test associations",
+                all_conflicts,
+            ),
             target_symbols=(),
             existing_tests_to_run=(),
         )
@@ -367,9 +454,10 @@ def evaluate_bootstrap_rules(
     for sym in covered:
         regression_tests.update(symbol_to_test_files.get(sym.qualified_name, set()))
 
-    rationale = (
+    rationale = _append_conflict_note(
         f"Bootstrap mode: test generation scheduled for {len(ordered_targets)} "
-        f"uncovered symbol(s) out of {len(uncovered)} total uncovered"
+        f"uncovered symbol(s) out of {len(uncovered)} total uncovered",
+        all_conflicts,
     )
 
     return RoutingDecision(
