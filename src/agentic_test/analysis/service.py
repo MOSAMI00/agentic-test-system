@@ -340,17 +340,7 @@ class AnalysisService:
                             seen_contract_changes.add(sym.qualified_name)
                             if sym.qualified_name not in affected_qualnames:
                                 affected_symbols.append(
-                                    SymbolContract(
-                                        qualified_name=cur_sym.qualified_name,
-                                        symbol_type=cur_sym.symbol_type,
-                                        file_path=cur_sym.file_path,
-                                        line_range=cur_sym.line_range,
-                                        signature=cur_sym.signature,
-                                        docstring=cur_sym.docstring,
-                                        dependencies=cur_sym.dependencies,
-                                        is_affected=True,
-                                        body_start_line=cur_sym.body_start_line,
-                                    )
+                                    cur_sym.model_copy(update={"is_affected": True})
                                 )
                                 affected_qualnames.add(sym.qualified_name)
                         elif sym.qualified_name in affected_qualnames:
@@ -372,17 +362,7 @@ class AnalysisService:
 
                 if is_deleted:
                     deleted_symbols.append(
-                        SymbolContract(
-                            qualified_name=sym.qualified_name,
-                            symbol_type=sym.symbol_type,
-                            file_path=sym.file_path,
-                            line_range=sym.line_range,
-                            signature=sym.signature,
-                            docstring=sym.docstring,
-                            dependencies=sym.dependencies,
-                            is_affected=True,
-                            body_start_line=sym.body_start_line,
-                        )
+                        sym.model_copy(update={"is_affected": True})
                     )
 
         # A-16b / WP-11.3: Collect eligible current repository-relative test files impacted by the diff.

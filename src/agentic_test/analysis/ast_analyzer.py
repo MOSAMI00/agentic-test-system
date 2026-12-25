@@ -723,19 +723,9 @@ class PythonASTAnalyzer(CodeAnalyzer):
                         break
 
             if is_affected:
-                # Create an updated SymbolContract with is_affected=True
+                # Create an updated SymbolContract preserving all fields with is_affected=True
                 affected_symbols.append(
-                    SymbolContract(
-                        qualified_name=symbol.qualified_name,
-                        symbol_type=symbol.symbol_type,
-                        file_path=symbol.file_path,
-                        line_range=symbol.line_range,
-                        signature=symbol.signature,
-                        docstring=symbol.docstring,
-                        dependencies=symbol.dependencies,
-                        is_affected=True,
-                        body_start_line=symbol.body_start_line,
-                    )
+                    symbol.model_copy(update={"is_affected": True})
                 )
 
         return affected_symbols

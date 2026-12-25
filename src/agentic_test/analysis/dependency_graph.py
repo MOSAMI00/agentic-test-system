@@ -750,19 +750,7 @@ class StaticDependencyGraph:
             if deps == sym.dependencies:
                 updated.append(sym)
             else:
-                updated.append(
-                    SymbolContract(
-                        qualified_name=sym.qualified_name,
-                        symbol_type=sym.symbol_type,
-                        file_path=sym.file_path,
-                        line_range=sym.line_range,
-                        signature=sym.signature,
-                        docstring=sym.docstring,
-                        dependencies=deps,
-                        is_affected=sym.is_affected,
-                        body_start_line=sym.body_start_line,
-                    )
-                )
+                updated.append(sym.model_copy(update={"dependencies": deps}))
         return updated
 
     def resolve_upstream_impact(
@@ -855,16 +843,11 @@ class StaticDependencyGraph:
             sym = self._symbols_by_qualname.get(qn)
             if sym is not None:
                 result.append(
-                    SymbolContract(
-                        qualified_name=sym.qualified_name,
-                        symbol_type=sym.symbol_type,
-                        file_path=sym.file_path,
-                        line_range=sym.line_range,
-                        signature=sym.signature,
-                        docstring=sym.docstring,
-                        dependencies=self.get_dependencies(sym.qualified_name),
-                        is_affected=False,
-                        body_start_line=sym.body_start_line,
+                    sym.model_copy(
+                        update={
+                            "dependencies": self.get_dependencies(sym.qualified_name),
+                            "is_affected": False,
+                        }
                     )
                 )
         return tuple(result)
