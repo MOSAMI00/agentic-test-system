@@ -31,6 +31,7 @@ from agentic_test.planning.rules import (
     compute_decision_hash,
     evaluate_bootstrap_rules,
     evaluate_precedence_rules,
+    is_root_test_runner_config_hunk,
 )
 
 
@@ -526,6 +527,50 @@ class ExecutionPlanner:
                 f"{rationale} [static test_imports selected {len(extra_import_selected_tests)} "
                 f"regression test file(s); not treated as execution coverage]"
             )
+
+        # PL-07 / PL-15 (OD-05 = A): Root test-runner config edits schedule all eligible
+        # (canonical, non-ignored) existing test files under ROUTE_TO_DOCKER_EXECUTION.
+        if (
+            not bootstrap
+            and not is_fast_static_exit
+            and len(snapshot.affected_symbols) == 0
+            and len(snapshot.deleted_symbols) == 0
+            and not decision.target_symbols
+            and any(is_root_test_runner_config_hunk(h) for h in snapshot.diff_hunks)
+        ):
+            eligible_config_tests = tuple(
+                sorted(
+                    {
+                        p
+                        for p in snapshot.existing_test_files
+                        if (
+                            _canonical_rel_posix(
+                                p.as_posix(),
+                                repo_root_posix=repo_root_posix,
+                            )
+                            not in ignored_set
+                        )
+                    },
+                    key=lambda p: p.as_posix(),
+                )
+            )
+            if eligible_config_tests:
+                existing_tests_to_run = tuple(
+                    sorted(
+                        set(existing_tests_to_run) | set(eligible_config_tests),
+                        key=lambda p: p.as_posix(),
+                    )
+                )
+                route = WorkflowRoute.ROUTE_TO_DOCKER_EXECUTION
+                rationale = (
+                    f"{rationale} [OD-05=A: root test-runner config modified; "
+                    f"scheduling {len(eligible_config_tests)} eligible test file(s)]"
+                )
+            elif route == WorkflowRoute.ROUTE_NO_OP:
+                rationale = (
+                    f"{rationale} [OD-05=A: root test-runner config modified; "
+                    f"no eligible non-ignored tests exist to schedule]"
+                )
 
         if baseline_unusable and not is_fast_static_exit:
             assert baseline_coverage is not None

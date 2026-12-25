@@ -43,14 +43,63 @@ NON_CODE_EXTENSIONS: FrozenSet[str] = frozenset({
 })
 
 
-def is_non_code_hunk(hunk: DiffHunk) -> bool:
-    """Returns True if the diff hunk modifies a recognized non-code file."""
-    path = hunk.file_path
-    ext = path.suffix.lower()
+PYTHON_CODE_EXTENSIONS: FrozenSet[str] = frozenset({".py", ".pyi"})
+
+ROOT_TEST_RUNNER_CONFIGS: FrozenSet[str] = frozenset({
+    "pyproject.toml",
+    "pytest.ini",
+    "setup.cfg",
+    "tox.ini",
+    ".coveragerc",
+})
+
+
+def _is_python_code_path(path: Path) -> bool:
+    """Checks Python suffix (.py / .pyi) before any leading-dot rule (PL-07)."""
     name = path.name.lower()
-    if name.startswith("."):
-        return True
-    return ext in NON_CODE_EXTENSIONS and ext != ".py"
+    return any(name.endswith(ext) for ext in PYTHON_CODE_EXTENSIONS)
+
+
+def _is_root_test_runner_config_path(path: Path) -> bool:
+    """True iff canonical repository-relative path has no directory component and is a root config (OD-05 = A)."""
+    s = path.as_posix().replace("\\", "/").strip()
+    while "//" in s:
+        s = s.replace("//", "/")
+    if s.startswith("/workspace/src/"):
+        s = s[len("/workspace/src/"):]
+    if not s:
+        return False
+    norm = posixpath.normpath(s)
+    if norm in ("", ".", "..") or norm.startswith("../") or "/" in norm:
+        return False
+    return norm.lower() in ROOT_TEST_RUNNER_CONFIGS
+
+
+def is_root_test_runner_config_hunk(hunk: DiffHunk) -> bool:
+    """Returns True if either file_path or old_file_path is a root test-runner config (OD-05 = A)."""
+    paths = [hunk.file_path]
+    if hunk.old_file_path is not None:
+        paths.append(hunk.old_file_path)
+    return any(_is_root_test_runner_config_path(p) for p in paths)
+
+
+def is_non_code_hunk(hunk: DiffHunk) -> bool:
+    """
+    Returns True if the diff hunk modifies strictly non-code files (PL-07, PL-15, OD-05 = A).
+    - Checks both file_path and old_file_path.
+    - Checks .py / .pyi suffix before any leading-dot rule (so .hidden.py and py->txt renames are code).
+    - Root test-runner configs are test-infrastructure changes, not non-code.
+    - All other non-Python files (including Dockerfile, Makefile, LICENSE, .sh, .sql, .css,
+      .gitignore, and nested pyproject.toml) are non-code (Rule P2).
+    """
+    paths = [hunk.file_path]
+    if hunk.old_file_path is not None:
+        paths.append(hunk.old_file_path)
+    if any(_is_python_code_path(p) for p in paths):
+        return False
+    if any(_is_root_test_runner_config_path(p) for p in paths):
+        return False
+    return True
 
 
 def are_all_hunks_non_code(diff_hunks: Sequence[DiffHunk]) -> bool:
