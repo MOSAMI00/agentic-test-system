@@ -257,7 +257,7 @@ def test_a02a_pure_rename_and_edited_rename_through_planning(tmp_path: Path) -> 
         files=(
             SymbolCoverageContexts(
                 file_path=Path("src/pkg/old_mod.py"),
-                line_contexts=((alpha_del.body_start_line, ("tests/test_old_mod.py::test_alpha|run",)),),
+                line_contexts=((alpha_del.body_start_line, ("tests/test_old.py::test_alpha|run",)),),
             ),
         ),
         exit_code=0,

@@ -13,6 +13,7 @@ WP-09 / GATE-08 (A-11c, U-01):
 
 from collections import defaultdict
 from pathlib import Path
+import posixpath
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 import uuid
 
@@ -31,22 +32,55 @@ from agentic_test.planning.rules import (
 )
 
 
-def _norm_posix(path: Path) -> str:
-    s = path.as_posix().replace("\\", "/")
+def _canonical_rel_posix(raw: str, repo_root_posix: Optional[str] = None) -> Optional[str]:
+    """
+    Pure in-memory canonicalization of a repository-relative POSIX path (PL-05).
+    - Normalizes backslashes, repeated slashes, './' segments, and internal 'a/../b'.
+    - Strips leading '/workspace/src/' once when present, or the explicit repo_root_posix
+      prefix when matching an in-repository absolute path string (zero filesystem access).
+    - Rejects empty strings, remaining absolute paths, drive-letter paths, and '..' escapes.
+    - Performs zero filesystem access and zero basename guessing.
+    """
+    s = raw.replace("\\", "/").strip()
+    if not s:
+        return None
+    while "//" in s:
+        s = s.replace("//", "/")
     if s.startswith("/workspace/src/"):
         s = s[len("/workspace/src/"):]
-    if s.startswith("./"):
-        s = s[2:]
-    return s
+    elif repo_root_posix:
+        root_norm = repo_root_posix.replace("\\", "/").rstrip("/")
+        while "//" in root_norm:
+            root_norm = root_norm.replace("//", "/")
+        prefix = f"{root_norm}/"
+        if root_norm and s.startswith(prefix):
+            s = s[len(prefix):]
+    if not s or s.startswith("/"):
+        return None
+    if len(s) >= 2 and s[1] == ":" and s[0].isalpha():
+        return None
+    norm = posixpath.normpath(s)
+    if norm in ("", ".", "..") or norm.startswith("../"):
+        return None
+    return norm
+
+
+def _norm_posix(path: Path) -> str:
+    canon = _canonical_rel_posix(path.as_posix())
+    if canon is not None:
+        return canon
+    return posixpath.normpath(path.as_posix().replace("\\", "/"))
 
 
 def _symbol_cov_keys(sym: SymbolContract, source_roots: Sequence[Path]) -> Set[str]:
     """Candidate normalized paths matching coverage.json keys for a symbol's file."""
-    base = _norm_posix(sym.file_path)
+    base = _canonical_rel_posix(sym.file_path.as_posix())
+    if base is None:
+        return set()
     keys = {base}
     for root in source_roots:
-        r_str = _norm_posix(root).rstrip("/")
-        if r_str and r_str != ".":
+        r_str = _canonical_rel_posix(root.as_posix())
+        if r_str:
             prefix = f"{r_str}/"
             if base.startswith(prefix):
                 keys.add(base[len(prefix):])
@@ -55,11 +89,42 @@ def _symbol_cov_keys(sym: SymbolContract, source_roots: Sequence[Path]) -> Set[s
     return keys
 
 
-def _extract_test_file_from_run_context(context: str) -> Optional[Path]:
+def _build_test_path_index(
+    existing_test_files: Sequence[Path],
+    source_roots: Sequence[Path],
+    repo_root_posix: Optional[str] = None,
+) -> Dict[str, Set[Path]]:
     """
-    Extracts normalized repository-relative test file path from a pytest-cov
-    dynamic context string. Accepts ONLY '|run' contexts (rejects '' import-time
-    and '|setup' / '|teardown' contexts).
+    Indexes canonical existing test files by exact normalized POSIX path and
+    source_roots-stripped projections (PL-05, PL-19 / OD-06 = A).
+    Never indexes by basename.
+    """
+    index: Dict[str, Set[Path]] = defaultdict(set)
+    for tf in existing_test_files:
+        norm_tf = _canonical_rel_posix(tf.as_posix(), repo_root_posix=repo_root_posix)
+        if norm_tf is None:
+            continue
+        index[norm_tf].add(tf)
+        for root in source_roots:
+            r_str = _canonical_rel_posix(root.as_posix(), repo_root_posix=repo_root_posix)
+            if r_str:
+                prefix = f"{r_str}/"
+                if norm_tf.startswith(prefix):
+                    stripped = norm_tf[len(prefix):]
+                    if stripped:
+                        index[stripped].add(tf)
+    return index
+
+
+def _extract_test_file_from_run_context(
+    context: str,
+    repo_root_posix: Optional[str] = None,
+) -> Optional[str]:
+    """
+    Extracts canonical normalized repository-relative test file path from a pytest-cov
+    dynamic context string (PL-05). Accepts ONLY '|run' contexts (rejects '' import-time
+    and '|setup' / '|teardown' contexts). Preserves parametrized IDs containing '::'
+    inside brackets (e.g. 'tests/test_x.py::test_fn[a::b]|run').
     """
     if not context.endswith("|run"):
         return None
@@ -68,14 +133,7 @@ def _extract_test_file_from_run_context(context: str) -> Optional[Path]:
         test_file_str = node_id.split("::", 1)[0]
     else:
         test_file_str = node_id
-    test_file_str = test_file_str.replace("\\", "/").strip()
-    if test_file_str.startswith("/workspace/src/"):
-        test_file_str = test_file_str[len("/workspace/src/"):]
-    if test_file_str.startswith("./"):
-        test_file_str = test_file_str[2:]
-    if not test_file_str:
-        return None
-    return Path(test_file_str)
+    return _canonical_rel_posix(test_file_str, repo_root_posix=repo_root_posix)
 
 
 class ExecutionPlanner:
@@ -132,8 +190,32 @@ class ExecutionPlanner:
             )
         )
 
+        repo_root_posix = snapshot.repo_path.as_posix()
+
+        # Single unified ignored-test set (PL-14): takes precedence across every source route.
+        ignored_set: Set[str] = set()
+        if baseline_coverage is not None:
+            for ignored_path in baseline_coverage.ignored_test_files:
+                norm_ignored = _canonical_rel_posix(
+                    ignored_path.as_posix(),
+                    repo_root_posix=repo_root_posix,
+                )
+                if norm_ignored is not None:
+                    ignored_set.add(norm_ignored)
+
+        filtered_modified_test_files = tuple(
+            p
+            for p in snapshot.modified_test_files
+            if (
+                _canonical_rel_posix(p.as_posix(), repo_root_posix=repo_root_posix)
+                not in ignored_set
+            )
+        )
+
         positively_associated_symbols: Set[str] = set()
         symbol_to_test_files: Dict[str, Set[Path]] = defaultdict(set)
+        rejected_ambiguous_keys: Set[str] = set()
+        rejected_unmatched_keys: Set[str] = set()
 
         if bootstrap:
             all_actionable_symbols: List[SymbolContract] = list(snapshot.all_symbols)
@@ -151,10 +233,29 @@ class ExecutionPlanner:
             and not baseline_unusable
             and all_actionable_symbols
         ):
+            # PL-05: merge colliding normalized cov_by_file entries deterministically.
+            cov_by_file_merged: Dict[str, Dict[int, Set[str]]] = defaultdict(lambda: defaultdict(set))
+            for entry in baseline_coverage.files:
+                norm_file = _canonical_rel_posix(entry.file_path.as_posix())
+                if norm_file is None:
+                    continue
+                for line_no, ctxs in entry.line_contexts:
+                    cov_by_file_merged[norm_file][line_no].update(ctxs)
+
             cov_by_file: Dict[str, Tuple[Tuple[int, Tuple[str, ...]], ...]] = {
-                _norm_posix(entry.file_path): entry.line_contexts
-                for entry in baseline_coverage.files
+                norm_file: tuple(
+                    (ln, tuple(sorted(ctx_set)))
+                    for ln, ctx_set in sorted(line_map.items())
+                )
+                for norm_file, line_map in cov_by_file_merged.items()
             }
+
+            test_path_index = _build_test_path_index(
+                snapshot.existing_test_files,
+                snapshot.project_layout.source_roots,
+                repo_root_posix=repo_root_posix,
+            )
+
             for sym in all_actionable_symbols:
                 body_start = sym.body_start_line if sym.body_start_line is not None else sym.line_range[0]
                 body_end = sym.line_range[1]
@@ -162,7 +263,7 @@ class ExecutionPlanner:
                     continue
 
                 matched_line_contexts: Optional[Tuple[Tuple[int, Tuple[str, ...]], ...]] = None
-                for key in _symbol_cov_keys(sym, snapshot.project_layout.source_roots):
+                for key in sorted(_symbol_cov_keys(sym, snapshot.project_layout.source_roots)):
                     if key in cov_by_file:
                         matched_line_contexts = cov_by_file[key]
                         break
@@ -172,10 +273,29 @@ class ExecutionPlanner:
                 for line_no, ctxs in matched_line_contexts:
                     if body_start <= line_no <= body_end:
                         for ctx in ctxs:
-                            test_path = _extract_test_file_from_run_context(ctx)
-                            if test_path is not None:
+                            extracted_key = _extract_test_file_from_run_context(
+                                ctx,
+                                repo_root_posix=repo_root_posix,
+                            )
+                            if extracted_key is None:
+                                continue
+                            # PL-19 (OD-06 = A): accept strictly 1 canonical match; reject 0 or >1.
+                            matches = test_path_index.get(extracted_key, set())
+                            if len(matches) == 1:
+                                canonical_test_path = next(iter(matches))
+                                norm_match = _canonical_rel_posix(
+                                    canonical_test_path.as_posix(),
+                                    repo_root_posix=repo_root_posix,
+                                )
+                                # PL-14: exclude ignored tests from |run associations too.
+                                if norm_match in ignored_set:
+                                    continue
                                 positively_associated_symbols.add(sym.qualified_name)
-                                symbol_to_test_files[sym.qualified_name].add(test_path)
+                                symbol_to_test_files[sym.qualified_name].add(canonical_test_path)
+                            elif len(matches) > 1:
+                                rejected_ambiguous_keys.add(extracted_key)
+                            else:
+                                rejected_unmatched_keys.add(extracted_key)
 
         # Evaluate rules: dedicated independent evaluation for bootstrap vs standard diff precedence
         if bootstrap:
@@ -192,7 +312,7 @@ class ExecutionPlanner:
                 positively_associated_symbols=positively_associated_symbols,
                 symbol_to_test_files=symbol_to_test_files,
                 deleted_symbols=snapshot.deleted_symbols,
-                modified_test_files=snapshot.modified_test_files,
+                modified_test_files=filtered_modified_test_files,
                 indirect_affected_symbols=snapshot.indirect_affected_symbols,
             )
 
@@ -208,7 +328,6 @@ class ExecutionPlanner:
 
         if baseline_unusable and not is_fast_static_exit:
             assert baseline_coverage is not None
-            ignored_set = {_norm_posix(p) for p in baseline_coverage.ignored_test_files}
             fallback_source = (
                 tuple(snapshot.modified_test_files)
                 if snapshot.modified_test_files
@@ -216,7 +335,11 @@ class ExecutionPlanner:
             )
             fallback_tests = tuple(
                 sorted(
-                    {p for p in fallback_source if _norm_posix(p) not in ignored_set},
+                    {
+                        p
+                        for p in fallback_source
+                        if (_canonical_rel_posix(p.as_posix()) not in ignored_set)
+                    },
                     key=lambda p: p.as_posix(),
                 )
             )
@@ -251,7 +374,6 @@ class ExecutionPlanner:
             and len(snapshot.affected_symbols) == 0
             and not decision.target_symbols
         ):
-            ignored_set = {_norm_posix(p) for p in baseline_coverage.ignored_test_files}
             eligible_tests = tuple(
                 sorted(
                     {
@@ -259,7 +381,7 @@ class ExecutionPlanner:
                         for p in (
                             set(snapshot.existing_test_files) | set(snapshot.modified_test_files)
                         )
-                        if _norm_posix(p) not in ignored_set
+                        if (_canonical_rel_posix(p.as_posix()) not in ignored_set)
                     },
                     key=lambda p: p.as_posix(),
                 )
@@ -278,7 +400,8 @@ class ExecutionPlanner:
                 )
             else:
                 if existing_tests_to_run and all(
-                    _norm_posix(p) in ignored_set for p in existing_tests_to_run
+                    (_canonical_rel_posix(p.as_posix()) in ignored_set)
+                    for p in existing_tests_to_run
                 ):
                     existing_tests_to_run = ()
                 if not existing_tests_to_run:
@@ -288,12 +411,53 @@ class ExecutionPlanner:
                     f"no eligible non-ignored tests exist to schedule]"
                 )
 
-        # Planning-level consistency guard (PL-03): never return ROUTE_NO_OP with scheduled tests or targets.
+        # PL-14: Final defense-in-depth exclusion of ignored_test_files from existing_tests_to_run.
+        if ignored_set and existing_tests_to_run:
+            existing_tests_to_run = tuple(
+                sorted(
+                    {
+                        p
+                        for p in existing_tests_to_run
+                        if (
+                            _canonical_rel_posix(
+                                p.as_posix(),
+                                repo_root_posix=repo_root_posix,
+                            )
+                            not in ignored_set
+                        )
+                    },
+                    key=lambda p: p.as_posix(),
+                )
+            )
+
+        # Deterministic rejection summary for PL-19 (OD-06 = A).
+        if rejected_ambiguous_keys:
+            ambig_summary = ", ".join(sorted(rejected_ambiguous_keys))
+            rationale = (
+                f"{rationale} [rejected {len(rejected_ambiguous_keys)} ambiguous coverage test path(s): "
+                f"{ambig_summary}]"
+            )
+        if rejected_unmatched_keys:
+            unmatched_summary = ", ".join(sorted(rejected_unmatched_keys))
+            rationale = (
+                f"{rationale} [rejected {len(rejected_unmatched_keys)} unmatched coverage test path(s): "
+                f"{unmatched_summary}]"
+            )
+
+        # Planning-level consistency guard (PL-03 / PL-14):
+        # never return ROUTE_NO_OP with scheduled tests or targets, and never return
+        # ROUTE_TO_DOCKER_EXECUTION with zero scheduled tests.
         if route == WorkflowRoute.ROUTE_NO_OP:
             if decision.target_symbols:
                 route = WorkflowRoute.ROUTE_TO_TEST_GENERATION
             elif existing_tests_to_run:
                 route = WorkflowRoute.ROUTE_TO_DOCKER_EXECUTION
+        elif route == WorkflowRoute.ROUTE_TO_DOCKER_EXECUTION and not existing_tests_to_run:
+            route = (
+                WorkflowRoute.ROUTE_TO_TEST_GENERATION
+                if decision.target_symbols
+                else WorkflowRoute.ROUTE_NO_OP
+            )
 
         # Compute deterministic audit hash
         decision_hash = compute_decision_hash(
