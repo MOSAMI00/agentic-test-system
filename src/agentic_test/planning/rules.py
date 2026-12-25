@@ -4,7 +4,9 @@ Stage 3 Section 4.4.4.2 & Stage 2 Section 4.3.1.2.
 Pure Python logic enforcing INV-03 (Zero-LLM Gate).
 """
 
+from dataclasses import dataclass
 import hashlib
+import heapq
 import json
 from pathlib import Path
 import posixpath
@@ -222,28 +224,97 @@ def _append_conflict_note(rationale: str, conflicting_names: Sequence[str]) -> s
 
 
 def order_symbols_structurally(symbols: Collection[SymbolContract]) -> Tuple[SymbolContract, ...]:
-    """Sorts symbol contracts deterministically using structural fallback ordering."""
-    return tuple(sorted(symbols, key=symbol_sort_key))
+    """
+    Sorts symbol contracts deterministically using cycle-safe topological ordering
+    (Kahn's algorithm with a min-heap keyed on ``symbol_sort_key``) so independent
+    callees come before dependent callers within the target set (PL-11 / UC-02 Step 5).
+
+    - Parses ``SymbolContract.dependencies`` entries of the form
+      ``"pkg.mod.callee: signature"`` or ``"pkg.mod.callee"`` using exact qualified
+      name matching (the segment before the first ``:``, stripped).
+    - No bare-name, suffix, or basename guessing.
+    - Dependencies outside the target set create no edges.
+    - Output is identical to ``symbol_sort_key`` when there are no inter-target dependencies.
+    - Cycles break deterministically by ``symbol_sort_key``.
+    - Output is independent of input order.
+    """
+    items = sorted(symbols, key=symbol_sort_key)
+    n = len(items)
+    if n <= 1:
+        return tuple(items)
+
+    # Map exact qualified names to all indices in `items` (supports OD-09=B conflicting entries).
+    indices_by_qname: Dict[str, List[int]] = {}
+    for idx, sym in enumerate(items):
+        indices_by_qname.setdefault(sym.qualified_name, []).append(idx)
+
+    adj: List[Set[int]] = [set() for _ in range(n)]
+    in_degree: List[int] = [0] * n
+
+    for caller_idx, sym in enumerate(items):
+        for raw_dep in sym.dependencies:
+            dep_qname = raw_dep.split(":", 1)[0].strip()
+            if not dep_qname:
+                continue
+            for callee_idx in indices_by_qname.get(dep_qname, ()):
+                if callee_idx == caller_idx:
+                    continue
+                if caller_idx not in adj[callee_idx]:
+                    adj[callee_idx].add(caller_idx)
+                    in_degree[caller_idx] += 1
+
+    ready_heap: List[Tuple[Tuple[int, str, int, str], int]] = [
+        (symbol_sort_key(items[i]), i) for i in range(n) if in_degree[i] == 0
+    ]
+    heapq.heapify(ready_heap)
+
+    emitted: List[bool] = [False] * n
+    result: List[SymbolContract] = []
+
+    while len(result) < n:
+        if ready_heap:
+            _, cur = heapq.heappop(ready_heap)
+            if emitted[cur]:
+                continue
+        else:
+            # Deterministic cycle breaker: pick the smallest unemitted symbol_sort_key.
+            cur = next(i for i in range(n) if not emitted[i])
+        emitted[cur] = True
+        result.append(items[cur])
+        for nxt in adj[cur]:
+            if emitted[nxt]:
+                continue
+            in_degree[nxt] -= 1
+            if in_degree[nxt] == 0:
+                heapq.heappush(ready_heap, (symbol_sort_key(items[nxt]), nxt))
+
+    return tuple(result)
 
 
 def compute_decision_hash(
     source_tree_hash: str,
     route: WorkflowRoute,
-    rationale: str,
-    target_symbols: Sequence[SymbolContract],
-    existing_tests_to_run: Sequence[Path],
+    rationale: str = "",
+    target_symbols: Sequence[SymbolContract] = (),
+    existing_tests_to_run: Sequence[Path] = (),
 ) -> str:
     """
-    Computes deterministic SHA-256 decision hash over canonical JSON representation.
-    Stage 2 [FR-06] & Stage 3 Section 4.4.4.2.
+    Computes deterministic SHA-256 decision hash over canonical JSON representation
+    of the structural decision determinants (PL-12, PL-18, OD-08 = A).
+
+    The ``rationale`` parameter is retained solely for caller compatibility and
+    no longer affects the digest. Path separators are normalized explicitly
+    (``\\`` -> ``/``) so Linux and Windows produce identical digests, and
+    ``existing_tests`` are sorted and deduplicated. ``target_symbols`` stays
+    order-sensitive to reflect PL-11 ordering.
     """
+    _ = rationale
     payload = {
-        "existing_tests": sorted(p.as_posix() for p in existing_tests_to_run),
-        "rationale": rationale,
+        "existing_tests": sorted({p.as_posix().replace("\\", "/") for p in existing_tests_to_run}),
         "route": route.value,
         "source_tree_hash": source_tree_hash.lower(),
         "target_symbols": [
-            f"{s.qualified_name}:{s.file_path.as_posix()}:{s.line_range[0]}-{s.line_range[1]}"
+            f"{s.qualified_name}:{s.file_path.as_posix().replace(chr(92), '/')}:{s.line_range[0]}-{s.line_range[1]}"
             for s in target_symbols
         ],
     }
@@ -256,20 +327,14 @@ def compute_decision_hash(
     return hashlib.sha256(canonical_bytes).hexdigest()
 
 
+@dataclass(frozen=True)
 class RoutingDecision:
-    """Container for the result of deterministic precedence evaluation."""
+    """Immutable container for the result of deterministic precedence evaluation (NFR-06, PL-13)."""
 
-    def __init__(
-        self,
-        route: WorkflowRoute,
-        rationale: str,
-        target_symbols: Tuple[SymbolContract, ...],
-        existing_tests_to_run: Tuple[Path, ...],
-    ) -> None:
-        self.route = route
-        self.rationale = rationale
-        self.target_symbols = target_symbols
-        self.existing_tests_to_run = existing_tests_to_run
+    route: WorkflowRoute
+    rationale: str
+    target_symbols: Tuple[SymbolContract, ...]
+    existing_tests_to_run: Tuple[Path, ...]
 
 
 def evaluate_precedence_rules(
@@ -288,7 +353,7 @@ def evaluate_precedence_rules(
     Args:
         diff_hunks: Sequence of unified diff change hunks.
         affected_symbols: Sequence of surviving SymbolContract records overlapping diff hunks.
-        positively_associated_symbols: Set of symbol qualified names with STATICALLY_ASSOCIATED evidence.
+        positively_associated_symbols: Set of symbol qualified names with positive test associations.
         symbol_to_test_files: Mapping from symbol qualified name to distinct test paths with positive evidence.
         deleted_symbols: Sequence of SymbolContract records deleted in the working tree diff.
 
@@ -364,7 +429,7 @@ def evaluate_precedence_rules(
                 existing_tests_to_run=(),
             )
 
-        # Case B: Deleted callables possess positive static test associations (regression execution required)
+        # Case B: Deleted callables possess positive test associations (regression execution required)
         if len(deleted_covered) > 0:
             tests_to_run: Set[Path] = set(modified_test_set) | indirect_covered_tests
             for sym in deleted_covered:
@@ -373,7 +438,7 @@ def evaluate_precedence_rules(
             return RoutingDecision(
                 route=WorkflowRoute.ROUTE_TO_DOCKER_EXECUTION,
                 rationale=_append_conflict_note(
-                    f"Deleted callables detected with positive static test associations: regression execution for {len(deleted_covered)} deleted symbol(s)",
+                    f"Deleted callables detected with positive test associations: regression execution for {len(deleted_covered)} deleted symbol(s)",
                     all_conflicts,
                 ),
                 target_symbols=(),
@@ -462,12 +527,12 @@ def evaluate_precedence_rules(
 
         if len(deleted_covered) > 0:
             p3_rationale = (
-                f"All {len(dedup_affected)} surviving affected symbols possess positive static test associations, "
+                f"All {len(dedup_affected)} surviving affected symbols possess positive test associations, "
                 f"plus {len(deleted_covered)} deleted symbol(s) with regression tests: regression execution{stub_note}"
             )
         else:
             p3_rationale = (
-                f"All {len(dedup_affected)} affected symbols possess positive static test associations: "
+                f"All {len(dedup_affected)} affected symbols possess positive test associations: "
                 f"regression execution{stub_note}"
             )
 
@@ -519,7 +584,7 @@ def evaluate_bootstrap_rules(
 
     Args:
         all_symbols: All parsed public application symbols discovered in repository.
-        positively_associated_symbols: Set of symbol qualified names with STATICALLY_ASSOCIATED evidence.
+        positively_associated_symbols: Set of symbol qualified names with positive test associations.
         symbol_to_test_files: Mapping from symbol qualified name to distinct test paths with positive evidence.
         max_bootstrap_targets: Maximum number of uncovered targets to select for generation (default: 5).
 
@@ -582,10 +647,11 @@ def evaluate_bootstrap_rules(
     )
 
     if len(uncovered) == 0:
+        evaluable_count = len(covered)
         return RoutingDecision(
             route=WorkflowRoute.ROUTE_NO_OP,
             rationale=_append_conflict_note(
-                f"Bootstrap scan complete: all {len(dedup_all)} application symbols possess positive test associations{boot_stub_note}",
+                f"Bootstrap scan complete: all {evaluable_count} application symbols possess positive test associations{boot_stub_note}",
                 all_conflicts,
             ),
             target_symbols=(),

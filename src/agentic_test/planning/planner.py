@@ -799,6 +799,18 @@ class ExecutionPlanner:
                 else WorkflowRoute.ROUTE_NO_OP
             )
 
+        # PL-13: Annotate rationale when generation is planned with baseline_coverage=None
+        # despite existing test files being present in the repository.
+        if (
+            route == WorkflowRoute.ROUTE_TO_TEST_GENERATION
+            and baseline_coverage is None
+            and snapshot.existing_test_files
+        ):
+            rationale = (
+                f"{rationale} [baseline_coverage=None despite "
+                f"{len(snapshot.existing_test_files)} existing test file(s)]"
+            )
+
         # Compute deterministic audit hash
         decision_hash = compute_decision_hash(
             source_tree_hash=snapshot.source_tree_hash,

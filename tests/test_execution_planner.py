@@ -280,7 +280,7 @@ def test_rule_p3_all_affected_symbols_covered_selects_docker_execution(tmp_path:
     plan = planner.plan(snapshot, baseline_coverage=_baseline_cov_from_associations(snapshot, _cov_assocs))
 
     assert plan.route == WorkflowRoute.ROUTE_TO_DOCKER_EXECUTION
-    assert "All 2 affected symbols possess positive static test associations" in plan.rationale
+    assert "All 2 affected symbols possess positive test associations" in plan.rationale
     assert plan.target_symbols == ()
     assert plan.existing_tests_to_run == (test_file,)
 
@@ -830,7 +830,7 @@ def test_planner_routes_covered_deleted_callable_to_docker_execution(tmp_path: P
     assert plan.route == WorkflowRoute.ROUTE_TO_DOCKER_EXECUTION
     assert plan.target_symbols == ()
     assert plan.existing_tests_to_run == (test_file_mul,)
-    assert plan.rationale == "Deleted callables detected with positive static test associations: regression execution for 1 deleted symbol(s)"
+    assert plan.rationale == "Deleted callables detected with positive test associations: regression execution for 1 deleted symbol(s)"
 
 
 def test_planner_mixed_deleted_covered_and_surviving_uncovered_symbols(tmp_path: Path) -> None:
@@ -948,7 +948,7 @@ def test_planner_mixed_deleted_covered_and_surviving_covered_symbols(tmp_path: P
     assert plan.target_symbols == ()
     assert plan.existing_tests_to_run == (test_add, test_mul)
     assert plan.rationale == (
-        "All 1 surviving affected symbols possess positive static test associations, "
+        "All 1 surviving affected symbols possess positive test associations, "
         "plus 1 deleted symbol(s) with regression tests: regression execution"
     )
 
