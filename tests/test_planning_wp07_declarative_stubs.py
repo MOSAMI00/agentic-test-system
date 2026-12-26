@@ -235,6 +235,8 @@ def with_impl(x: object) -> object:
     assert syms["m.BaseService.abstract_prop"].is_declarative_stub is True
     assert syms["m.Outer.InnerEmpty"].is_declarative_stub is True
     assert syms["m.stub_only"].is_declarative_stub is True
+    # WP-08h: annotation-only TypedDict is now treated as a declarative stub.
+    assert syms["m.Payload"].is_declarative_stub is True
 
     # False (executable or outside constrained rule)
     assert syms["m.BaseService.abstract_concrete"].is_declarative_stub is False
@@ -244,7 +246,6 @@ def with_impl(x: object) -> object:
     assert syms["m.Point"].is_declarative_stub is False
     assert syms["m.Color"].is_declarative_stub is False
     assert syms["m.Pair"].is_declarative_stub is False
-    assert syms["m.Payload"].is_declarative_stub is False
     assert syms["m.WithAssign"].is_declarative_stub is False
     assert syms["m.Outer"].is_declarative_stub is False
     assert syms["m.Outer.concrete"].is_declarative_stub is False

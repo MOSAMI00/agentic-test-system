@@ -194,6 +194,39 @@ def _is_protocol_class(node: ast.ClassDef) -> bool:
     return any(_is_protocol_base(b) for b in node.bases)
 
 
+def _is_typeddict_base(base: ast.expr) -> bool:
+    """Matches TypedDict, typing.TypedDict, typing_extensions.TypedDict (and subscripted forms)."""
+    target: ast.expr = base.value if isinstance(base, ast.Subscript) else base
+    if isinstance(target, ast.Name):
+        return target.id == "TypedDict"
+    if isinstance(target, ast.Attribute) and target.attr == "TypedDict":
+        return isinstance(target.value, ast.Name) and target.value.id in ("typing", "typing_extensions")
+    return False
+
+
+def _is_typeddict_class(node: ast.ClassDef) -> bool:
+    """True iff any base matches TypedDict; class keywords (e.g. total=) are ignored (WP-08h)."""
+    return any(_is_typeddict_base(b) for b in node.bases)
+
+
+def _is_declarative_typeddict_body(stmts: Sequence[ast.stmt]) -> bool:
+    """
+    True iff every statement in a TypedDict class body is declarative:
+    `pass`, a docstring string constant, `...` (Ellipsis), or an annotation-only
+    member (`ast.AnnAssign` with `value is None`) (WP-08h).
+    """
+    for stmt in stmts:
+        if isinstance(stmt, ast.Pass):
+            continue
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+            if stmt.value.value is Ellipsis or isinstance(stmt.value.value, str):
+                continue
+        if isinstance(stmt, ast.AnnAssign) and stmt.value is None:
+            continue
+        return False
+    return True
+
+
 def _is_dataclass_class(node: ast.ClassDef) -> bool:
     """Matches @dataclass and @dataclasses.dataclass (optionally called with kwargs)."""
     for dec in node.decorator_list:
@@ -498,12 +531,17 @@ class PythonASTAnalyzer(CodeAnalyzer):
                 cls_doc = ast.get_docstring(node)
                 cls_sig = _format_class_signature(node)
                 cls_is_protocol = _is_protocol_class(node)
+                cls_is_typeddict = _is_typeddict_class(node)
                 # @dataclass synthesizes executable runtime methods even with a `pass` body.
                 cls_is_stub = (
                     (
                         _is_declarative_protocol_body(node.body)
                         if cls_is_protocol
-                        else _is_declarative_body(node.body)
+                        else (
+                            _is_declarative_typeddict_body(node.body)
+                            if cls_is_typeddict
+                            else _is_declarative_body(node.body)
+                        )
                     )
                     and not _is_dataclass_class(node)
                 )

@@ -124,7 +124,8 @@ def _init_and_edit(
             "P10a_typeddict",
             "from typing import TypedDict\nclass P(TypedDict):\n    name: str\n",
             "from typing import TypedDict\nclass P(TypedDict):\n    name: str\n    tag: str\n",
-            "m.P", False, WorkflowRoute.ROUTE_TO_TEST_GENERATION, ["m.P"], WorkflowRoute.ROUTE_TO_TEST_GENERATION, ["m.P"],
+            # WP-08h: annotation-only TypedDict is now treated as a declarative stub.
+            "m.P", True, WorkflowRoute.ROUTE_NO_OP, [], WorkflowRoute.ROUTE_NO_OP, [],
         ),
         (
             "P10b_namedtuple",
