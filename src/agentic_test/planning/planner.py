@@ -380,17 +380,21 @@ class ExecutionPlanner:
                 if matched_key is None or not matched_line_contexts:
                     continue
 
-                # PL-06: Exclude same-file child method / nested class spans strictly inside
-                # a CLASS symbol's line_range so child '|run' lines never cover the parent CLASS.
-                child_spans: List[Tuple[int, int]] = []
+                # PL-06 / WP-08c (Finding A): Exclude same-file child method / nested class spans
+                # strictly inside a CLASS symbol's line_range so child '|run' lines never cover
+                # the parent CLASS. Inspect deduplicated union of snapshot.all_symbols and
+                # all_actionable_symbols so unchanged children are excluded while incomplete or
+                # synthetic snapshots keep working.
+                child_spans_set: Set[Tuple[int, int]] = set()
                 if sym.symbol_type == SymbolType.CLASS:
                     sym_norm_file = _canonical_rel_posix(
                         sym.file_path.as_posix(),
                         repo_root_posix=repo_root_posix,
                     )
                     cls_prefix = f"{sym.qualified_name}."
-                    for other in all_actionable_symbols:
-                        if other is sym:
+                    seen_child_candidates: Set[Tuple[str, str, Tuple[int, int]]] = set()
+                    for other in (*snapshot.all_symbols, *all_actionable_symbols):
+                        if other is sym or other.qualified_name == sym.qualified_name:
                             continue
                         if not other.qualified_name.startswith(cls_prefix):
                             continue
@@ -398,9 +402,15 @@ class ExecutionPlanner:
                             other.file_path.as_posix(),
                             repo_root_posix=repo_root_posix,
                         )
-                        if sym_norm_file is not None and other_norm_file == sym_norm_file:
-                            if sym.line_range[0] <= other.line_range[0] and other.line_range[1] <= sym.line_range[1]:
-                                child_spans.append(other.line_range)
+                        if sym_norm_file is None or other_norm_file != sym_norm_file:
+                            continue
+                        cand_key = (other.qualified_name, other_norm_file, other.line_range)
+                        if cand_key in seen_child_candidates:
+                            continue
+                        seen_child_candidates.add(cand_key)
+                        if sym.line_range[0] <= other.line_range[0] and other.line_range[1] <= sym.line_range[1]:
+                            child_spans_set.add(other.line_range)
+                child_spans: List[Tuple[int, int]] = sorted(child_spans_set)
 
                 # PL-01 (OD-02 = A): Determine whether any diff-added line inside the symbol's
                 # own body is proven uncovered via missing_lines (never from |run absence alone).
@@ -520,6 +530,18 @@ class ExecutionPlanner:
                     )
                     if mod_name:
                         module_edit_targets.add(mod_name)
+                    # WP-08c (Finding C): include old module identity for constant-only renames.
+                    if (
+                        hunk.change_type == ChangeType.RENAMED
+                        and hunk.old_file_path is not None
+                    ):
+                        old_mod_name = _derive_module_name_from_path(
+                            hunk.old_file_path,
+                            snapshot.project_layout.source_roots,
+                            repo_root_posix=repo_root_posix,
+                        )
+                        if old_mod_name:
+                            module_edit_targets.add(old_mod_name)
 
             any_deleted_targets = (
                 bool(deleted_sym_targets) or bool(deleted_module_targets)
@@ -662,16 +684,13 @@ class ExecutionPlanner:
 
         if baseline_unusable and not is_fast_static_exit:
             assert baseline_coverage is not None
-            fallback_source = (
-                tuple(snapshot.modified_test_files)
-                if snapshot.modified_test_files
-                else snapshot.existing_test_files
-            )
-            fallback_tests = tuple(
+            # WP-08c (Finding B2): prefer eligible (canonical, non-ignored) modified tests;
+            # only if none remain after filtering, fall back to eligible existing tests.
+            eligible_modified_fallback = tuple(
                 sorted(
                     {
                         p
-                        for p in fallback_source
+                        for p in snapshot.modified_test_files
                         if (
                             _canonical_rel_posix(
                                 p.as_posix(),
@@ -683,6 +702,25 @@ class ExecutionPlanner:
                     key=lambda p: p.as_posix(),
                 )
             )
+            if eligible_modified_fallback:
+                fallback_tests = eligible_modified_fallback
+            else:
+                fallback_tests = tuple(
+                    sorted(
+                        {
+                            p
+                            for p in snapshot.existing_test_files
+                            if (
+                                _canonical_rel_posix(
+                                    p.as_posix(),
+                                    repo_root_posix=repo_root_posix,
+                                )
+                                not in ignored_set
+                            )
+                        },
+                        key=lambda p: p.as_posix(),
+                    )
+                )
             if fallback_tests:
                 existing_tests_to_run = tuple(
                     sorted(
