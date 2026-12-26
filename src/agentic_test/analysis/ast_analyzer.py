@@ -144,9 +144,10 @@ def _is_declarative_body(stmts: Sequence[ast.stmt]) -> bool:
 def _is_declarative_protocol_body(stmts: Sequence[ast.stmt]) -> bool:
     """
     True iff every statement in a Protocol class body is declarative:
-    `pass`, a docstring string constant, `...` (Ellipsis), or a FunctionDef /
+    `pass`, a docstring string constant, `...` (Ellipsis), an annotation-only
+    member (`ast.AnnAssign` with `value is None`), or a FunctionDef /
     AsyncFunctionDef whose own body is declarative under `_is_declarative_body`
-    (PL-04, OD-04 = A, WP-08d). Does NOT treat `ast.AnnAssign` as declarative.
+    (PL-04, OD-04 = A, WP-08d, WP-08g).
     """
     for stmt in stmts:
         if isinstance(stmt, ast.Pass):
@@ -154,6 +155,8 @@ def _is_declarative_protocol_body(stmts: Sequence[ast.stmt]) -> bool:
         if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
             if stmt.value.value is Ellipsis or isinstance(stmt.value.value, str):
                 continue
+        if isinstance(stmt, ast.AnnAssign) and stmt.value is None:
+            continue
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if _is_declarative_body(stmt.body):
                 continue

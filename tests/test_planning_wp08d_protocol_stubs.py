@@ -159,8 +159,8 @@ def test_f_extraction_protocol_with_assignment_stays_non_stub() -> None:
     assert by_name["proto.AttrProto"].is_declarative_stub is False
 
 
-def test_g_integration_annassign_protocol_remains_non_stub(tmp_path: Path) -> None:
-    """Integration (g): AnnProto (ast.AnnAssign without value) remains non-stub (out of scope)."""
+def test_g_integration_annassign_protocol_is_declarative_stub(tmp_path: Path) -> None:
+    """Integration (g): AnnProto (ast.AnnAssign without value) is declarative under WP-08g."""
     base_src = (
         "from typing import Protocol\n\n"
         "class AnnProto(Protocol):\n"
@@ -180,9 +180,10 @@ def test_g_integration_annassign_protocol_remains_non_stub(tmp_path: Path) -> No
     plan = ExecutionPlanner().plan(snapshot)
 
     by_name = {s.qualified_name: s for s in snapshot.affected_symbols}
-    assert by_name["proto.AnnProto"].is_declarative_stub is False
-    assert plan.route == WorkflowRoute.ROUTE_TO_TEST_GENERATION
-    assert [s.qualified_name for s in plan.target_symbols] == ["proto.AnnProto"]
+    assert by_name["proto.AnnProto"].is_declarative_stub is True
+    assert plan.route == WorkflowRoute.ROUTE_NO_OP
+    assert plan.target_symbols == ()
+    assert plan.existing_tests_to_run == ()
 
 
 def test_h_extraction_qualified_typing_protocol_and_aliased_import_limit() -> None:
