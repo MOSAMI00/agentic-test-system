@@ -28,6 +28,7 @@ from agentic_test.core.models import (
     RepositoryValidationError,
     SymbolContract,
     SymbolType,
+    TestFileImports,
 )
 from agentic_test.core.paths import is_confined_repo_path, read_python_source
 from agentic_test.core.protocols.analyzer import CodeAnalyzer, SyntaxParsingError
@@ -374,13 +375,19 @@ class AnalysisService:
         }
         modified_tests_set: Set[Path] = set()
 
-        def _add_surviving_tests_under(rel_norm_path: str) -> None:
+        def _surviving_tests_under(rel_norm_path: str) -> List[Path]:
             parent_dir = posixpath.dirname(rel_norm_path)
+            matched: List[Path] = []
             for t_norm, t_rel in existing_test_norm_map.items():
                 if not parent_dir or parent_dir == ".":
-                    modified_tests_set.add(t_rel)
+                    matched.append(t_rel)
                 elif self._is_under_dir(t_norm, parent_dir):
-                    modified_tests_set.add(t_rel)
+                    matched.append(t_rel)
+            return matched
+
+        def _add_surviving_tests_under(rel_norm_path: str) -> None:
+            for t_rel in _surviving_tests_under(rel_norm_path):
+                modified_tests_set.add(t_rel)
 
         for hunk in diff_hunks:
             if hunk.file_path.suffix != ".py":
@@ -463,6 +470,42 @@ class AnalysisService:
             test_files=parsed_existing_tests,
             pre_parsed_asts=parsed_test_asts,
         )
+        # WP-08f (Option (a)): Extract imports from already-parsed conftest.py files
+        # (reusing parsed_test_asts; zero extra file reads) and propagate them to surviving
+        # eligible tests under each conftest.py's directory subtree. Never add conftest.py
+        # itself to test_imports or scheduled tests.
+        if conftest_files:
+            conftest_imports = test_discovery.extract_test_imports(
+                repo_path=repo_path,
+                test_files=conftest_files,
+                pre_parsed_asts=parsed_test_asts,
+            )
+            if conftest_imports:
+                imports_by_test: Dict[str, Set[str]] = {}
+                test_path_by_norm: Dict[str, Path] = {}
+                for entry in test_imports:
+                    norm_t = normalize_repo_rel_posix(entry.test_file, repo_path)
+                    test_path_by_norm.setdefault(norm_t, entry.test_file)
+                    imports_by_test.setdefault(norm_t, set()).update(entry.imported_targets)
+                propagated = False
+                for cf_entry in conftest_imports:
+                    if not cf_entry.imported_targets:
+                        continue
+                    cf_norm = normalize_repo_rel_posix(cf_entry.test_file, repo_path)
+                    for t_rel in _surviving_tests_under(cf_norm):
+                        t_norm = normalize_repo_rel_posix(t_rel, repo_path)
+                        test_path_by_norm.setdefault(t_norm, t_rel)
+                        imports_by_test.setdefault(t_norm, set()).update(cf_entry.imported_targets)
+                        propagated = True
+                if propagated:
+                    test_imports = tuple(
+                        TestFileImports(
+                            test_file=test_path_by_norm[t_norm],
+                            imported_targets=tuple(sorted(imports_by_test[t_norm])),
+                        )
+                        for t_norm in sorted(imports_by_test.keys())
+                        if imports_by_test[t_norm]
+                    )
 
         # Snapshot is invalid if any file touched by the working-tree diff contains syntax errors
         is_valid = not has_diff_syntax_error
