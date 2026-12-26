@@ -141,6 +141,26 @@ def _is_declarative_body(stmts: Sequence[ast.stmt]) -> bool:
     return True
 
 
+def _is_declarative_protocol_body(stmts: Sequence[ast.stmt]) -> bool:
+    """
+    True iff every statement in a Protocol class body is declarative:
+    `pass`, a docstring string constant, `...` (Ellipsis), or a FunctionDef /
+    AsyncFunctionDef whose own body is declarative under `_is_declarative_body`
+    (PL-04, OD-04 = A, WP-08d). Does NOT treat `ast.AnnAssign` as declarative.
+    """
+    for stmt in stmts:
+        if isinstance(stmt, ast.Pass):
+            continue
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+            if stmt.value.value is Ellipsis or isinstance(stmt.value.value, str):
+                continue
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if _is_declarative_body(stmt.body):
+                continue
+        return False
+    return True
+
+
 def _is_abstractmethod_decorator(dec: ast.expr) -> bool:
     """Matches @abstractmethod and @abc.abstractmethod (including call forms if any)."""
     target: ast.expr = dec.func if isinstance(dec, ast.Call) else dec
@@ -476,7 +496,14 @@ class PythonASTAnalyzer(CodeAnalyzer):
                 cls_sig = _format_class_signature(node)
                 cls_is_protocol = _is_protocol_class(node)
                 # @dataclass synthesizes executable runtime methods even with a `pass` body.
-                cls_is_stub = _is_declarative_body(node.body) and not _is_dataclass_class(node)
+                cls_is_stub = (
+                    (
+                        _is_declarative_protocol_body(node.body)
+                        if cls_is_protocol
+                        else _is_declarative_body(node.body)
+                    )
+                    and not _is_dataclass_class(node)
+                )
 
                 _record_contract(
                     SymbolContract(
