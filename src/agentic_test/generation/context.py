@@ -775,11 +775,11 @@ class ContextAssembler:
         """Constructs full prompt representation for token estimation."""
         parts = [
             f"Target Symbol: {target_symbol.qualified_name} ({target_symbol.symbol_type.value})",
-            f"Signature: {target_symbol.signature}",
+            f"Signature: {mask_secrets(target_symbol.signature)}",
             f"Source File: {target_symbol.file_path}",
         ]
         if canonical_import_hint:
-            parts.append(canonical_import_hint)
+            parts.append(mask_secrets(canonical_import_hint))
         if module_imports:
             parts.append("Module Imports:\n" + "\n".join(module_imports))
         if enclosing_class_context:
