@@ -487,7 +487,7 @@ def test_permission_denied_is_fatal_and_does_not_retry() -> None:
 
 
 def test_rate_limit_retries_and_exhausts_budget() -> None:
-    service = LiteLLMService(api_key=SecretStr("sk-dummy"), allow_external_transmission=True, max_retries=2)
+    service = LiteLLMService(api_key=SecretStr("sk-dummy"), allow_external_transmission=True, max_retries=2, sleep_fn=lambda _: None)
     rate_err = RateLimitError(
         message="Rate limit exceeded",
         llm_provider="openai",
@@ -504,7 +504,7 @@ def test_rate_limit_retries_and_exhausts_budget() -> None:
 
 
 def test_transient_error_succeeds_on_retry() -> None:
-    service = LiteLLMService(api_key=SecretStr("sk-dummy"), allow_external_transmission=True, max_retries=2)
+    service = LiteLLMService(api_key=SecretStr("sk-dummy"), allow_external_transmission=True, max_retries=2, sleep_fn=lambda _: None)
     timeout_err = Timeout(
         message="Connection timed out",
         model="gpt-4o-mini",

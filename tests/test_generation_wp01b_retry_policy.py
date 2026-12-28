@@ -115,6 +115,7 @@ def test_ge01_old_3x3_amplification_capped_at_single_transport_cycle() -> None:
         api_key=SecretStr("sk-dummy"),
         allow_external_transmission=True,
         max_retries=2,
+        sleep_fn=lambda _: None,
     )
     service = GenerationService(llm_service=llm)
     rate_err = RateLimitError(message="429", llm_provider="openai", model="gpt-4o-mini")
@@ -310,6 +311,7 @@ def test_ge01_generic_status_code_429_retries_to_cap_and_raises_transport_error(
         api_key=SecretStr("sk-dummy"),
         allow_external_transmission=True,
         max_retries=2,
+        sleep_fn=lambda _: None,
     )
     err = _SyntheticStatusError(status_code=429)
     with patch("litellm.completion", side_effect=err) as mock_completion:
@@ -335,6 +337,7 @@ def test_ge01_retryable_transport_errors_cap_and_raise_transport_error(exc_facto
         api_key=SecretStr("sk-dummy"),
         allow_external_transmission=True,
         max_retries=2,
+        sleep_fn=lambda _: None,
     )
     with patch("litellm.completion", side_effect=err) as mock_completion:
         with pytest.raises(LLMTransportError):

@@ -4,9 +4,11 @@ Stage 3 Section 4.4.2.3 Listing 4.3 and Iteration 1.4 Component Architecture.
 """
 
 import json
+import math
 import os
 import re
-from typing import Any, Dict, List, Optional, Tuple, Type, TypeVar, Union
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple, Type, TypeVar, Union
 
 # Enforce local offline cost map and disable background telemetry before import
 os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
@@ -65,6 +67,49 @@ def _is_strict_schema_rejection(err: Exception) -> bool:
     return "response_format" in msg or "json_schema" in msg or "strict" in msg
 
 
+BACKOFF_BASE_SECONDS: float = 1.0
+BACKOFF_FACTOR: float = 2.0
+BACKOFF_CAP_SECONDS: float = 8.0
+
+
+def _validate_int_min(name: str, value: object, min_value: int) -> int:
+    """Validates value is a non-bool int >= min_value."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int (not bool), got {type(value).__name__}.")
+    if value < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {value}.")
+    return value
+
+
+def _validate_finite_float_range(
+    name: str,
+    value: object,
+    *,
+    min_value: Optional[float] = None,
+    max_value: Optional[float] = None,
+    strict_min: bool = False,
+) -> float:
+    """Validates value is a finite non-bool int/float within the specified range."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a real number (not bool), got {type(value).__name__}.")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"{name} must be finite, got {value}.")
+    if min_value is not None:
+        if (strict_min and fval <= min_value) or (not strict_min and fval < min_value):
+            op = ">" if strict_min else ">="
+            raise ValueError(f"{name} must be {op} {min_value}, got {value}.")
+    if max_value is not None and fval > max_value:
+        raise ValueError(f"{name} must be <= {max_value}, got {value}.")
+    return fval
+
+
+def _backoff_delay(attempt_index: int) -> float:
+    """Deterministic exponential backoff capped at BACKOFF_CAP_SECONDS (no jitter)."""
+    delay = BACKOFF_BASE_SECONDS * (BACKOFF_FACTOR ** (attempt_index - 1))
+    return min(BACKOFF_CAP_SECONDS, delay)
+
+
 T = TypeVar("T", bound=BaseModel)
 
 
@@ -76,9 +121,7 @@ class RunBudgetTracker:
     """
 
     def __init__(self, max_requests: int = 5) -> None:
-        if max_requests < 1:
-            raise ValueError("max_requests must be at least 1")
-        self._max_requests: int = max_requests
+        self._max_requests: int = _validate_int_min("max_requests", max_requests, 1)
         self._total_requests: int = 0
 
     @property
@@ -123,6 +166,8 @@ class LiteLLMService(LLMService):
         budget_tracker: Optional[RunBudgetTracker] = None,
         max_retries: int = 2,
         timeout: float = 30.0,
+        *,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self._model: str = model
         self._allow_external_transmission: bool = allow_external_transmission
@@ -133,8 +178,11 @@ class LiteLLMService(LLMService):
         self._budget_tracker: RunBudgetTracker = (
             budget_tracker if budget_tracker is not None else RunBudgetTracker(max_requests=20)
         )
-        self._max_retries: int = max_retries
-        self._timeout: float = timeout
+        self._max_retries: int = _validate_int_min("max_retries", max_retries, 0)
+        self._timeout: float = _validate_finite_float_range(
+            "timeout", timeout, min_value=0.0, strict_min=True
+        )
+        self._sleep_fn: Callable[[float], None] = sleep_fn
         self._response_format_mode: str = "json_schema"
 
         # Suppress LiteLLM console output and telemetry
@@ -189,13 +237,18 @@ class LiteLLMService(LLMService):
             return None
 
         env_var = self._get_provider_env_var(self._model)
-        key_from_env = os.environ.get(env_var)
-        if not key_from_env:
-            raise LLMRunAbortError(
-                f"Missing credentials: No API key provided for model '{self._model}'. "
-                f"Pass api_key as SecretStr or configure environment variable {env_var}."
-            )
-        return key_from_env
+        candidates = [env_var]
+        if env_var == "GEMINI_API_KEY":
+            candidates.append("GOOGLE_API_KEY")
+        candidates.append("AGENTIC_TEST_API_KEY")
+        for candidate_var in candidates:
+            key_from_env = os.environ.get(candidate_var)
+            if key_from_env:
+                return key_from_env
+        raise LLMRunAbortError(
+            f"Missing credentials: No API key provided for model '{self._model}'. "
+            f"Pass api_key as SecretStr or configure environment variable {env_var}."
+        )
 
     @staticmethod
     def _extract_choice_data(choice: Any) -> Tuple[Optional[str], Optional[str], Optional[str]]:
@@ -233,6 +286,11 @@ class LiteLLMService(LLMService):
         Transmits prompt to cognitive model via LiteLLM and parses response into validated schema.
         Enforces privacy gate, request cap, structured schema, refusal abort, and bounded retries.
         """
+        validated_temperature = _validate_finite_float_range(
+            "temperature", temperature, min_value=0.0, max_value=2.0
+        )
+        validated_max_tokens = _validate_int_min("max_tokens", max_tokens, 1)
+
         # 1. Privacy Pre-flight Gate
         if not self._allow_external_transmission and not self._is_local_model(self._model):
             raise LLMRunAbortError(
@@ -286,12 +344,13 @@ class LiteLLMService(LLMService):
                 response = litellm.completion(
                     model=self._model,
                     messages=messages,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
+                    temperature=validated_temperature,
+                    max_tokens=validated_max_tokens,
                     response_format=response_format,
                     api_key=api_key_str,
                     timeout=self._timeout,
                     num_retries=0,
+                    drop_params=True,
                     **{"no-log": True},
                 )
                 break
@@ -322,6 +381,7 @@ class LiteLLMService(LLMService):
                     raise LLMTransportError(
                         f"LLM transport error after {attempts} attempts for model '{self._model}': {type(err).__name__}"
                     ) from None
+                self._sleep_fn(_backoff_delay(attempts))
                 continue
             except Exception as err:
                 status_code = getattr(err, "status_code", None)
@@ -337,6 +397,7 @@ class LiteLLMService(LLMService):
                     raise LLMTransportError(
                         f"LLM communication error after {attempts} attempts for model '{self._model}': {type(err).__name__}"
                     ) from None
+                self._sleep_fn(_backoff_delay(attempts))
                 continue
 
         # 5. Response Validation and Structure Parsing

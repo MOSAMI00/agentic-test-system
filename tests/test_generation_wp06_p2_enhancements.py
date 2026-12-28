@@ -300,3 +300,187 @@ def test_ge09_source_root_whole_segment_match_does_not_strip_src2(tmp_path: Path
 
     assert cands[0].test_file_path == Path("tests/test_src2_mod__fn.py")
     assert "Canonical Import: from src2.mod import fn" in mock_llm.calls[0]["prompt"]
+
+
+# ---------------------------------------------------------------------------
+# GEN-WP-06 (commit 2/4: GE-10 retry backoff, bounds, drop_params, key fallback)
+# ---------------------------------------------------------------------------
+
+
+def _make_ok_completion_resp() -> object:
+    from unittest.mock import MagicMock
+
+    resp = MagicMock()
+    choice = MagicMock()
+    choice.finish_reason = "stop"
+    choice.message.content = (
+        '{"imports":["import pytest"],"test_code":"def test_x():\\n    assert True\\n",'
+        '"rationale":"ok","mock_targets":[]}'
+    )
+    choice.message.refusal = None
+    resp.choices = [choice]
+    return resp
+
+
+def test_ge10_backoff_sequence_capped_and_no_sleep_after_last() -> None:
+    """Transient transport errors sleep 1, 2, 4, 8, 8 (no sleep after last attempt)."""
+    from unittest.mock import patch
+    import pytest
+    from litellm.exceptions import RateLimitError
+    from pydantic import SecretStr
+    from agentic_test.generation.exceptions import LLMTransportError
+    from agentic_test.generation.litellm_service import LiteLLMService, RunBudgetTracker
+
+    recorded: list[float] = []
+    llm = LiteLLMService(
+        api_key=SecretStr("sk-dummy"),
+        allow_external_transmission=True,
+        budget_tracker=RunBudgetTracker(max_requests=10),
+        max_retries=5,
+        sleep_fn=recorded.append,
+    )
+    err = RateLimitError(message="429", llm_provider="openai", model="gpt-4o-mini")
+    with patch("litellm.completion", side_effect=err) as mock_comp:
+        with pytest.raises(LLMTransportError):
+            llm.generate_structured("p", "s", CandidateSynthesisSchema)
+
+    assert mock_comp.call_count == 6
+    assert recorded == [1.0, 2.0, 4.0, 8.0, 8.0]
+
+
+def test_ge10_no_sleep_on_non_retryable_4xx_or_json_object_fallback() -> None:
+    """Non-retryable 4xx and json_object fallback never sleep."""
+    from unittest.mock import patch
+    import httpx
+    import pytest
+    from litellm.exceptions import BadRequestError
+    from pydantic import SecretStr
+    from agentic_test.generation.exceptions import LLMNonRetryableRequestError
+    from agentic_test.generation.litellm_service import LiteLLMService
+
+    recorded: list[float] = []
+    llm = LiteLLMService(
+        api_key=SecretStr("sk-dummy"),
+        allow_external_transmission=True,
+        max_retries=2,
+        sleep_fn=recorded.append,
+    )
+    r = httpx.Response(400, request=httpx.Request("POST", "https://api.example.invalid/v1"))
+    err_4xx = BadRequestError(message="bad input", llm_provider="openai", model="gpt-4o-mini", response=r)
+    with patch("litellm.completion", side_effect=err_4xx):
+        with pytest.raises(LLMNonRetryableRequestError):
+            llm.generate_structured("p", "s", CandidateSynthesisSchema)
+    assert recorded == []
+
+    err_schema = BadRequestError(
+        message="unsupported response_format json_schema",
+        llm_provider="openai",
+        model="gpt-4o-mini",
+        response=r,
+    )
+    with patch("litellm.completion", side_effect=[err_schema, _make_ok_completion_resp()]):
+        llm.generate_structured("p", "s", CandidateSynthesisSchema)
+    assert recorded == []
+
+
+def test_ge10_drop_params_and_no_log_both_passed() -> None:
+    """Completion call passes both drop_params=True and no-log=True."""
+    from unittest.mock import patch
+    from pydantic import SecretStr
+    from agentic_test.generation.litellm_service import LiteLLMService
+
+    llm = LiteLLMService(
+        api_key=SecretStr("sk-dummy"),
+        allow_external_transmission=True,
+        sleep_fn=lambda _: None,
+    )
+    with patch("litellm.completion", return_value=_make_ok_completion_resp()) as mock_comp:
+        llm.generate_structured("p", "s", CandidateSynthesisSchema)
+
+    kwargs = mock_comp.call_args.kwargs
+    assert kwargs["drop_params"] is True
+    assert kwargs["no-log"] is True
+
+
+def test_ge10_parameter_bounds_validation() -> None:
+    """Strict bounds reject bool, wrong type, zero/negative, NaN, and infinity."""
+    import math
+    import pytest
+    from pydantic import SecretStr
+    from agentic_test.generation.litellm_service import LiteLLMService, RunBudgetTracker
+
+    for bad_req in (0, -1, True, False, 1.5, "2"):
+        with pytest.raises((ValueError, TypeError)):
+            RunBudgetTracker(max_requests=bad_req)  # type: ignore[arg-type]
+
+    for bad_ret in (-1, True, False, 1.5, "1"):
+        with pytest.raises((ValueError, TypeError)):
+            LiteLLMService(max_retries=bad_ret, sleep_fn=lambda _: None)  # type: ignore[arg-type]
+
+    for bad_to in (0, -1.0, True, False, math.nan, math.inf, -math.inf, "10"):
+        with pytest.raises((ValueError, TypeError)):
+            LiteLLMService(timeout=bad_to, sleep_fn=lambda _: None)  # type: ignore[arg-type]
+
+    llm = LiteLLMService(
+        api_key=SecretStr("sk-dummy"),
+        allow_external_transmission=True,
+        sleep_fn=lambda _: None,
+    )
+    for bad_mt in (0, -5, True, False, 10.5, "10"):
+        with pytest.raises((ValueError, TypeError)):
+            llm.generate_structured("p", "s", CandidateSynthesisSchema, max_tokens=bad_mt)  # type: ignore[arg-type]
+
+    for bad_temp in (-0.1, 2.1, True, False, math.nan, math.inf, "0.5"):
+        with pytest.raises((ValueError, TypeError)):
+            llm.generate_structured("p", "s", CandidateSynthesisSchema, temperature=bad_temp)  # type: ignore[arg-type]
+
+    # Accepted edge values
+    from unittest.mock import patch
+
+    edge_llm = LiteLLMService(
+        api_key=SecretStr("sk-dummy"),
+        allow_external_transmission=True,
+        max_retries=0,
+        timeout=0.1,
+        budget_tracker=RunBudgetTracker(max_requests=2),
+        sleep_fn=lambda _: None,
+    )
+    with patch("litellm.completion", return_value=_make_ok_completion_resp()):
+        edge_llm.generate_structured("p", "s", CandidateSynthesisSchema, temperature=0.0, max_tokens=1)
+        edge_llm.generate_structured("p", "s", CandidateSynthesisSchema, temperature=2.0, max_tokens=1)
+
+
+def test_ge10_api_key_precedence_and_privacy_gate(monkeypatch: object) -> None:
+    """Key precedence: provider env -> GOOGLE_API_KEY (Gemini only) -> AGENTIC_TEST_API_KEY; privacy gate first."""
+    import pytest
+    from agentic_test.generation.exceptions import LLMRunAbortError
+    from agentic_test.generation.litellm_service import LiteLLMService
+
+    mp = monkeypatch
+    for var in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY", "AGENTIC_TEST_API_KEY"):
+        mp.delenv(var, raising=False)  # type: ignore[attr-defined]
+
+    gem = LiteLLMService(model="gemini/gemini-2.0-flash", allow_external_transmission=True, sleep_fn=lambda _: None)
+    with pytest.raises(LLMRunAbortError) as exc_info:
+        gem._resolve_api_key()
+    assert "sk-" not in str(exc_info.value)
+
+    mp.setenv("AGENTIC_TEST_API_KEY", "generic-key")  # type: ignore[attr-defined]
+    assert gem._resolve_api_key() == "generic-key"
+
+    mp.setenv("GOOGLE_API_KEY", "google-key")  # type: ignore[attr-defined]
+    assert gem._resolve_api_key() == "google-key"
+
+    mp.setenv("GEMINI_API_KEY", "gemini-key")  # type: ignore[attr-defined]
+    assert gem._resolve_api_key() == "gemini-key"
+
+    # Non-Gemini provider ignores GOOGLE_API_KEY, uses OPENAI_API_KEY -> AGENTIC_TEST_API_KEY
+    oai = LiteLLMService(model="gpt-4o-mini", allow_external_transmission=True, sleep_fn=lambda _: None)
+    assert oai._resolve_api_key() == "generic-key"
+    mp.setenv("OPENAI_API_KEY", "openai-key")  # type: ignore[attr-defined]
+    assert oai._resolve_api_key() == "openai-key"
+
+    # Privacy gate blocks before any key read
+    blocked = LiteLLMService(model="gpt-4o-mini", allow_external_transmission=False, sleep_fn=lambda _: None)
+    with pytest.raises(LLMRunAbortError, match="allow_external_transmission=False"):
+        blocked.generate_structured("p", "s", CandidateSynthesisSchema)
