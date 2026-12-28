@@ -187,18 +187,17 @@ class ContextAssembler:
         self, target_symbol: SymbolContract, repo_root: Optional[Path]
     ) -> str:
         """Reads target symbol source lines from disk if available, else signature."""
-        full_path: Path
-        if repo_root is not None and not target_symbol.file_path.is_absolute():
+        # Fail closed when no explicit repo_root is provided (GE-12 / A-19a Option A).
+        if repo_root is None:
+            doc = f'    """{target_symbol.docstring}"""\n' if target_symbol.docstring else ""
+            return f"{target_symbol.signature}:\n{doc}    ..."
+
+        if not target_symbol.file_path.is_absolute():
             full_path = repo_root / target_symbol.file_path
         else:
             full_path = target_symbol.file_path
 
-        can_read = (
-            is_safe_repo_file(repo_root, full_path)
-            if repo_root is not None
-            else full_path.is_file() and not full_path.is_symlink()
-        )
-        if can_read:
+        if is_safe_repo_file(repo_root, full_path):
             try:
                 lines = read_python_source(full_path).splitlines()
                 start, end = target_symbol.line_range
