@@ -484,3 +484,300 @@ def test_ge10_api_key_precedence_and_privacy_gate(monkeypatch: object) -> None:
     blocked = LiteLLMService(model="gpt-4o-mini", allow_external_transmission=False, sleep_fn=lambda _: None)
     with pytest.raises(LLMRunAbortError, match="allow_external_transmission=False"):
         blocked.generate_structured("p", "s", CandidateSynthesisSchema)
+
+
+# ---------------------------------------------------------------------------
+# GEN-WP-06 (commit 3/4: GE-13 / OD-GE-04 AST function-level selective pruning)
+# ---------------------------------------------------------------------------
+
+
+def _make_ge13_plan() -> ExecutionPlan:
+    return ExecutionPlan(
+        plan_id="plan-wp06-c3",
+        route=WorkflowRoute.ROUTE_TO_TEST_GENERATION,
+        target_symbols=(_make_symbol(),),
+        existing_tests_to_run=(),
+        rationale="GE-13 test plan",
+        decision_hash="hash-wp06-c3",
+    )
+
+
+def test_ge13_prunes_flagged_top_level_test_keeps_sibling_and_imports() -> None:
+    """Two top-level tests, one flagged: defective pruned, sibling & imports kept, sorted note added."""
+    from agentic_test.core.models import ValidationStatus
+
+    code = (
+        "def test_clean():\n"
+        "    assert 1 + 1 == 2\n\n"
+        "def test_zeta_bad(tmp_path):\n"
+        "    (tmp_path / 'a').write_text('x')\n\n"
+        "def test_alpha_bad():\n"
+        "    import os\n"
+        "    assert os is not None\n"
+    )
+    flagged = CandidateSynthesisSchema(
+        imports=("import pytest",),
+        test_code=code,
+        rationale="mixed",
+    )
+    mock_llm = MockLLMService(canned_responses=[flagged, flagged, flagged])
+    cands = GenerationService(llm_service=mock_llm).generate(_make_ge13_plan())
+
+    assert mock_llm.call_count == 3  # No extra LLM call beyond R_MAX_REPAIRS=2
+    assert cands[0].validation_status == ValidationStatus.PENDING
+    assert cands[0].quarantine_reason is None
+    assert cands[0].imports == ("import pytest",)
+    lines = cands[0].candidate_code.splitlines()
+    assert lines[0] == "# GENERATION-NOTE: pruned defective test functions: test_alpha_bad, test_zeta_bad"
+    assert "def test_clean():" in cands[0].candidate_code
+    assert "def test_alpha_bad" not in cands[0].candidate_code
+    assert "def test_zeta_bad" not in cands[0].candidate_code
+    assert "write_text" not in cands[0].candidate_code
+    assert "import os" not in cands[0].candidate_code
+
+
+def test_ge13_all_tests_flagged_passes_through_unchanged() -> None:
+    """When all tests are flagged, no pruning occurs and candidate passes through PENDING unchanged."""
+    from agentic_test.core.models import ValidationStatus
+
+    code = (
+        "def test_one(tmp_path):\n"
+        "    (tmp_path / 'a').write_text('x')\n\n"
+        "def test_two():\n"
+        "    import subprocess\n"
+        "    assert subprocess is not None\n"
+    )
+    flagged = CandidateSynthesisSchema(imports=(), test_code=code, rationale="all bad")
+    mock_llm = MockLLMService(canned_responses=[flagged, flagged, flagged])
+    cands = GenerationService(llm_service=mock_llm).generate(_make_ge13_plan())
+
+    assert mock_llm.call_count == 3
+    assert cands[0].validation_status == ValidationStatus.PENDING
+    assert cands[0].quarantine_reason is None
+    assert cands[0].candidate_code == code
+    assert "GENERATION-NOTE" not in cands[0].candidate_code
+
+
+def test_ge13_single_flagged_test_passes_through_unchanged() -> None:
+    """A single flagged test function cannot be pruned and passes through unchanged."""
+    from agentic_test.core.models import ValidationStatus
+
+    code = "def test_only():\n    import os\n    assert os is not None\n"
+    flagged = CandidateSynthesisSchema(imports=(), test_code=code, rationale="single bad")
+    mock_llm = MockLLMService(canned_responses=[flagged, flagged, flagged])
+    cands = GenerationService(llm_service=mock_llm).generate(_make_ge13_plan())
+
+    assert mock_llm.call_count == 3
+    assert cands[0].validation_status == ValidationStatus.PENDING
+    assert cands[0].candidate_code == code
+
+
+def test_ge13_finding_in_imports_prevents_pruning() -> None:
+    """A forbidden import in candidate.imports prevents pruning even with two clean tests."""
+    from agentic_test.core.models import ValidationStatus
+
+    code = (
+        "def test_one():\n"
+        "    assert True\n\n"
+        "def test_two():\n"
+        "    assert True\n"
+    )
+    flagged = CandidateSynthesisSchema(imports=("import os",), test_code=code, rationale="imp bad")
+    mock_llm = MockLLMService(canned_responses=[flagged, flagged, flagged])
+    cands = GenerationService(llm_service=mock_llm).generate(_make_ge13_plan())
+
+    assert mock_llm.call_count == 3
+    assert cands[0].validation_status == ValidationStatus.PENDING
+    assert cands[0].candidate_code == code
+    assert "GENERATION-NOTE" not in cands[0].candidate_code
+
+
+def test_ge13_finding_in_shared_helper_or_fixture_prevents_pruning() -> None:
+    """A finding in a shared helper or fixture prevents pruning even when sibling tests are clean."""
+    from agentic_test.core.models import ValidationStatus
+
+    code = (
+        "import pytest\n\n"
+        "@pytest.fixture\n"
+        "def shared_fx(tmp_path):\n"
+        "    (tmp_path / 'f').write_text('data')\n"
+        "    return tmp_path\n\n"
+        "def test_one():\n"
+        "    assert True\n\n"
+        "def test_two():\n"
+        "    assert True\n"
+    )
+    flagged = CandidateSynthesisSchema(imports=(), test_code=code, rationale="fx bad")
+    mock_llm = MockLLMService(canned_responses=[flagged, flagged, flagged])
+    cands = GenerationService(llm_service=mock_llm).generate(_make_ge13_plan())
+
+    assert cands[0].validation_status == ValidationStatus.PENDING
+    assert cands[0].candidate_code == code
+    assert "GENERATION-NOTE" not in cands[0].candidate_code
+
+
+def test_ge13_finding_in_module_level_statement_prevents_pruning() -> None:
+    """A finding in module-level code prevents pruning."""
+    from agentic_test.core.models import ValidationStatus
+
+    code = (
+        "import sys\n"
+        "def test_one():\n"
+        "    assert True\n\n"
+        "def test_two():\n"
+        "    assert True\n"
+    )
+    flagged = CandidateSynthesisSchema(imports=(), test_code=code, rationale="mod bad")
+    mock_llm = MockLLMService(canned_responses=[flagged, flagged, flagged])
+    cands = GenerationService(llm_service=mock_llm).generate(_make_ge13_plan())
+
+    assert cands[0].validation_status == ValidationStatus.PENDING
+    assert cands[0].candidate_code == code
+    assert "GENERATION-NOTE" not in cands[0].candidate_code
+
+
+def test_ge13_flagged_method_removed_class_kept_with_sibling() -> None:
+    """Flagged test method inside Test* class is removed while the class and clean sibling stay."""
+    from agentic_test.core.models import ValidationStatus
+
+    code = (
+        "class TestSuite:\n"
+        "    def test_keep(self):\n"
+        "        assert True\n\n"
+        "    def test_drop(self, tmp_path):\n"
+        "        (tmp_path / 'f').write_bytes(b'x')\n"
+    )
+    flagged = CandidateSynthesisSchema(imports=(), test_code=code, rationale="method bad")
+    mock_llm = MockLLMService(canned_responses=[flagged, flagged, flagged])
+    cands = GenerationService(llm_service=mock_llm).generate(_make_ge13_plan())
+
+    assert cands[0].validation_status == ValidationStatus.PENDING
+    lines = cands[0].candidate_code.splitlines()
+    assert lines[0] == "# GENERATION-NOTE: pruned defective test functions: test_drop"
+    assert "class TestSuite:" in cands[0].candidate_code
+    assert "def test_keep(self):" in cands[0].candidate_code
+    assert "def test_drop" not in cands[0].candidate_code
+
+
+def test_ge13_class_left_without_test_methods_is_removed() -> None:
+    """A Test* class whose only test method is pruned is removed while another valid test stays."""
+    from agentic_test.core.models import ValidationStatus
+
+    code = (
+        "class TestBadOnly:\n"
+        "    def test_only_bad(self):\n"
+        "        import subprocess\n"
+        "        assert subprocess is not None\n\n"
+        "def test_surviving():\n"
+        "    assert True\n"
+    )
+    flagged = CandidateSynthesisSchema(imports=(), test_code=code, rationale="cls emptied")
+    mock_llm = MockLLMService(canned_responses=[flagged, flagged, flagged])
+    cands = GenerationService(llm_service=mock_llm).generate(_make_ge13_plan())
+
+    assert cands[0].validation_status == ValidationStatus.PENDING
+    assert "class TestBadOnly" not in cands[0].candidate_code
+    assert "def test_only_bad" not in cands[0].candidate_code
+    assert "def test_surviving():" in cands[0].candidate_code
+    assert cands[0].candidate_code.splitlines()[0] == (
+        "# GENERATION-NOTE: pruned defective test functions: test_only_bad"
+    )
+
+
+def test_ge13_syntax_error_never_pruned_and_hard_defects_never_pruned() -> None:
+    """Guard: SyntaxError and hard structural defects keep repair/quarantine exhaustion behavior."""
+    from agentic_test.core.models import ValidationStatus
+
+    hard_cases = [
+        CandidateSynthesisSchema(imports=(), test_code="def test_ok():\n    assert True\n\ndef bad(:\n", rationale="syntax"),
+        CandidateSynthesisSchema(imports=("pytest",), test_code="def test_ok():\n    assert True\n", rationale="bare imp"),
+        CandidateSynthesisSchema(imports=(), test_code="def helper():\n    return 1\n", rationale="no tests"),
+        CandidateSynthesisSchema(imports=("x = 1",), test_code="def test_ok():\n    assert True\n", rationale="bad imp"),
+    ]
+    for case in hard_cases:
+        mock_llm = MockLLMService(canned_responses=[case, case, case])
+        cands = GenerationService(llm_service=mock_llm).generate(_make_ge13_plan())
+        assert mock_llm.call_count == 3
+        assert cands[0].validation_status == ValidationStatus.QUARANTINED
+        assert cands[0].quarantine_reason == "EXHAUSTED_GENERATION_REPAIRS"
+        assert "GENERATION-NOTE" not in cands[0].candidate_code
+
+
+def test_ge13_recheck_failure_discards_pruning_and_keeps_original() -> None:
+    """If post-prune verification/screening fails, discard pruning and return original unchanged."""
+    from unittest.mock import patch
+    from agentic_test.core.models import ValidationStatus
+
+    code = (
+        "def test_clean():\n"
+        "    assert True\n\n"
+        "def test_bad():\n"
+        "    import os\n"
+        "    assert os is not None\n"
+    )
+    flagged = CandidateSynthesisSchema(imports=(), test_code=code, rationale="mixed")
+    mock_llm = MockLLMService(canned_responses=[flagged, flagged, flagged])
+    svc = GenerationService(llm_service=mock_llm)
+
+    real_screen = svc._screen_advisory_gate2
+
+    def _always_flag_after_prune(tree: object) -> list[str]:
+        import ast
+
+        assert isinstance(tree, ast.Module)
+        res = real_screen(tree)
+        # Simulate unexpected advisory finding surviving re-check
+        return res if res else ["synthetic post-prune finding"]
+
+    with patch.object(svc, "_screen_advisory_gate2", side_effect=_always_flag_after_prune):
+        cands = svc.generate(_make_ge13_plan())
+
+    assert cands[0].validation_status == ValidationStatus.PENDING
+    assert cands[0].candidate_code == code
+    assert "GENERATION-NOTE" not in cands[0].candidate_code
+
+
+def test_ge13_repair_succeeding_before_exhaustion_does_not_prune() -> None:
+    """Guard: if repair succeeds before R_MAX_REPAIRS exhaustion, no pruning occurs."""
+    from agentic_test.core.models import ValidationStatus
+
+    flagged = CandidateSynthesisSchema(
+        imports=(),
+        test_code="def test_clean():\n    assert True\n\ndef test_bad():\n    import os\n",
+        rationale="mixed",
+    )
+    clean = CandidateSynthesisSchema(
+        imports=(),
+        test_code="def test_clean():\n    assert True\n\ndef test_bad():\n    assert True\n",
+        rationale="fixed",
+    )
+    mock_llm = MockLLMService(canned_responses=[flagged, clean])
+    cands = GenerationService(llm_service=mock_llm).generate(_make_ge13_plan())
+
+    assert mock_llm.call_count == 2
+    assert cands[0].validation_status == ValidationStatus.PENDING
+    assert cands[0].retry_count == 1
+    assert "GENERATION-NOTE" not in cands[0].candidate_code
+
+
+def test_ge13_deterministic_output_and_identifier_only_note() -> None:
+    """Repeated pruning runs produce byte-identical output and identifier-only note line."""
+    code = (
+        "def test_z():\n"
+        "    import os  # SECRET_TEXT_SHOULD_NOT_APPEAR\n\n"
+        "def test_keep():\n"
+        "    assert True\n\n"
+        "def test_a(tmp_path):\n"
+        "    (tmp_path / 'secret').write_text('NEVER_IN_NOTE')\n"
+    )
+    flagged = CandidateSynthesisSchema(imports=(), test_code=code, rationale="mixed")
+    svc = GenerationService(llm_service=MockLLMService(canned_responses=[flagged, flagged, flagged]))
+    out1 = svc._prune_defective_test_functions(code, ())
+    out2 = svc._prune_defective_test_functions(code, ())
+
+    assert out1 is not None
+    assert out1 == out2
+    note = out1.splitlines()[0]
+    assert note == "# GENERATION-NOTE: pruned defective test functions: test_a, test_z"
+    assert "SECRET_TEXT_SHOULD_NOT_APPEAR" not in note
+    assert "NEVER_IN_NOTE" not in note

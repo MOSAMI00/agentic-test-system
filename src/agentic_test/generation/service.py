@@ -8,7 +8,7 @@ import hashlib
 import re
 import uuid
 from pathlib import Path
-from typing import FrozenSet, List, Optional, Sequence, Set, Tuple
+from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 from agentic_test.core.models import (
     DiffHunk,
@@ -261,6 +261,11 @@ class GenerationService:
                     continue
 
                 # Syntactically & structurally valid (or exhausted only advisory findings)
+                if advisory_findings:
+                    pruned = self._prune_defective_test_functions(last_code, last_imports)
+                    if pruned is not None:
+                        last_code = pruned
+
                 return TestCandidate(
                     candidate_id=candidate_id,
                     run_id=run_id,
@@ -360,32 +365,205 @@ class GenerationService:
         return full_tree
 
     @staticmethod
-    def _screen_advisory_gate2(tree: ast.Module) -> List[str]:
+    def _screen_advisory_gate2_locations(tree: ast.Module) -> List[Tuple[Optional[int], str]]:
         """
-        Pure AST advisory Gate-2 pre-screen (OD-GE-03).
+        Pure AST advisory Gate-2 pre-screen (OD-GE-03 / GE-13).
+        Returns (lineno, message) pairs for each finding.
         Flags only ADVISORY_GATE2_FORBIDDEN_MODULES and ADVISORY_GATE2_FORBIDDEN_WRITE_METHODS.
         """
-        findings: List[str] = []
+        findings: List[Tuple[Optional[int], str]] = []
         for node in ast.walk(tree):
+            lineno: Optional[int] = getattr(node, "lineno", None)
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     root = alias.name.split(".")[0]
                     if root in ADVISORY_GATE2_FORBIDDEN_MODULES:
                         findings.append(
-                            f"Remove forbidden import '{alias.name}' and use in-memory fakes."
+                            (lineno, f"Remove forbidden import '{alias.name}' and use in-memory fakes.")
                         )
             elif isinstance(node, ast.ImportFrom) and node.module:
                 root = node.module.split(".")[0]
                 if root in ADVISORY_GATE2_FORBIDDEN_MODULES:
                     findings.append(
-                        f"Remove forbidden import from '{node.module}' and use in-memory fakes."
+                        (lineno, f"Remove forbidden import from '{node.module}' and use in-memory fakes.")
                     )
             elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
                 if node.func.attr in ADVISORY_GATE2_FORBIDDEN_WRITE_METHODS:
                     findings.append(
-                        f"Remove forbidden filesystem write call '.{node.func.attr}()' and use in-memory fakes."
+                        (
+                            lineno,
+                            f"Remove forbidden filesystem write call '.{node.func.attr}()' and use in-memory fakes.",
+                        )
                     )
         return findings
+
+    @classmethod
+    def _screen_advisory_gate2(cls, tree: ast.Module) -> List[str]:
+        """
+        Pure AST advisory Gate-2 pre-screen (OD-GE-03).
+        Flags only ADVISORY_GATE2_FORBIDDEN_MODULES and ADVISORY_GATE2_FORBIDDEN_WRITE_METHODS.
+        """
+        return [msg for _, msg in cls._screen_advisory_gate2_locations(tree)]
+
+    @staticmethod
+    def _node_line_span(node: ast.AST) -> Optional[Tuple[int, int]]:
+        """Returns inclusive 1-indexed (start_line, end_line) covering decorators when present."""
+        start = getattr(node, "lineno", None)
+        end = getattr(node, "end_lineno", None)
+        if not isinstance(start, int) or not isinstance(end, int):
+            return None
+        decorators = getattr(node, "decorator_list", ())
+        for dec in decorators:
+            dec_line = getattr(dec, "lineno", None)
+            if isinstance(dec_line, int) and dec_line < start:
+                start = dec_line
+        return (start, end)
+
+    def _prune_defective_test_functions(self, code: str, imports: tuple[str, ...]) -> Optional[str]:
+        """
+        Selectively prunes test functions/methods that carry advisory Gate-2 findings (GE-13 / OD-GE-04).
+
+        FR-20 / SEC-03 invariant: this pruning acts ONLY on generation-time
+        INVALID_GENERATED_TEST-style advisory Gate-2 defects inside test function/method
+        bodies. It never inspects execution or diagnosis outcomes and never prunes because
+        a test failed at run time, so it cannot hide an APPLICATION_BUG.
+
+        Returns pruned test_code with a deterministic sorted-identifier comment on line 1,
+        or None when pruning is not possible or fails post-prune re-verification.
+        """
+        # 1. Any advisory finding inside candidate.imports prevents pruning.
+        for entry in imports:
+            stripped = entry.strip()
+            if not stripped:
+                continue
+            try:
+                imp_tree = ast.parse(stripped)
+            except SyntaxError:
+                return None
+            if self._screen_advisory_gate2_locations(imp_tree):
+                return None
+
+        # 2. Parse test_code and collect advisory findings with exact line numbers.
+        try:
+            code_tree = ast.parse(code)
+        except SyntaxError:
+            return None
+
+        code_findings = self._screen_advisory_gate2_locations(code_tree)
+        if not code_findings:
+            return None
+
+        # 3. Map each top-level test_* function and Test* class's test_* methods to line spans.
+        #    Track each target as (key, identifier_name, (start, end), class_index_or_None).
+        top_funcs: List[Tuple[str, Tuple[int, int]]] = []
+        test_classes: List[Tuple[Tuple[int, int], List[Tuple[str, Tuple[int, int]]]]] = []
+
+        for node in code_tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+                span = self._node_line_span(node)
+                if span is None:
+                    return None
+                top_funcs.append((node.name, span))
+            elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+                cls_span = self._node_line_span(node)
+                if cls_span is None:
+                    return None
+                methods: List[Tuple[str, Tuple[int, int]]] = []
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test_"):
+                        m_span = self._node_line_span(item)
+                        if m_span is None:
+                            return None
+                        methods.append((item.name, m_span))
+                test_classes.append((cls_span, methods))
+
+        # 4. Every finding must map strictly inside a single test_* function or Test* test_* method.
+        flagged_top_indices: Set[int] = set()
+        flagged_class_methods: Dict[int, Set[int]] = {i: set() for i in range(len(test_classes))}
+        removed_names: List[str] = []
+
+        for lineno, _ in code_findings:
+            if lineno is None:
+                return None
+
+            matched = False
+            for idx, (fname, (s, e)) in enumerate(top_funcs):
+                if s <= lineno <= e:
+                    if idx not in flagged_top_indices:
+                        flagged_top_indices.add(idx)
+                        removed_names.append(fname)
+                    matched = True
+                    break
+
+            if not matched:
+                for c_idx, (_, methods) in enumerate(test_classes):
+                    for m_idx, (mname, (s, e)) in enumerate(methods):
+                        if s <= lineno <= e:
+                            if m_idx not in flagged_class_methods[c_idx]:
+                                flagged_class_methods[c_idx].add(m_idx)
+                                removed_names.append(mname)
+                            matched = True
+                            break
+                    if matched:
+                        break
+
+            if not matched:
+                # Finding in module-level code, shared helper/fixture, or class body outside a test method.
+                return None
+
+        if not removed_names:
+            return None
+
+        # 5. Require at least one surviving collectable test function or method.
+        surviving_top = len(top_funcs) - len(flagged_top_indices)
+        surviving_methods = sum(
+            len(methods) - len(flagged_class_methods[c_idx])
+            for c_idx, (_, methods) in enumerate(test_classes)
+        )
+        if surviving_top + surviving_methods < 1:
+            return None
+
+        # 6. Collect 1-indexed line numbers to delete (flagged functions/methods and emptied Test* classes).
+        lines_to_remove: Set[int] = set()
+        for idx in flagged_top_indices:
+            s, e = top_funcs[idx][1]
+            lines_to_remove.update(range(s, e + 1))
+
+        for c_idx, (cls_span, methods) in enumerate(test_classes):
+            flagged_m = flagged_class_methods[c_idx]
+            if not flagged_m:
+                continue
+            if len(flagged_m) == len(methods):
+                s, e = cls_span
+                lines_to_remove.update(range(s, e + 1))
+            else:
+                for m_idx in flagged_m:
+                    s, e = methods[m_idx][1]
+                    lines_to_remove.update(range(s, e + 1))
+
+        # 7. Splice lines while preserving untouched code and formatting, then prepend audit note.
+        safe_names = sorted({n for n in removed_names if n.isidentifier()})
+        if not safe_names:
+            return None
+        note_line = f"# GENERATION-NOTE: pruned defective test functions: {', '.join(safe_names)}"
+
+        kept_lines = [
+            line
+            for line_no, line in enumerate(code.splitlines(keepends=True), start=1)
+            if line_no not in lines_to_remove
+        ]
+        pruned_code = f"{note_line}\n{''.join(kept_lines)}"
+
+        # 8. Re-verify with the exact same structural verification and advisory screening.
+        try:
+            reverified_tree = self._verify_candidate_structure(pruned_code, imports)
+        except SyntaxError:
+            return None
+
+        if self._screen_advisory_gate2(reverified_tree):
+            return None
+
+        return pruned_code
 
     def _build_repair_prompt(
         self,
