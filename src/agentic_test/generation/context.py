@@ -3,13 +3,22 @@ Context assembly and prompt preparation for cognitive test generation.
 Iteration 1.4 Component Architecture.
 """
 
+import ast
+import keyword
 import posixpath
 import re
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 from pydantic import BaseModel, ConfigDict, Field
 
-from agentic_test.core.models import ChangeType, DiffHunk, FixtureSummary, SymbolContract, TestConventions
+from agentic_test.core.models import (
+    ChangeType,
+    DiffHunk,
+    FixtureSummary,
+    SymbolContract,
+    SymbolType,
+    TestConventions,
+)
 from agentic_test.core.paths import is_safe_repo_file, read_python_source
 from agentic_test.core.protocols.llm import LLMService
 from agentic_test.generation.exceptions import ContextBudgetExceededError
@@ -17,6 +26,9 @@ from agentic_test.generation.exceptions import ContextBudgetExceededError
 
 DEFAULT_MAX_TOKEN_BUDGET: int = 4000
 MAX_PROMPT_FIXTURES: int = 15
+_MAX_MODULE_IMPORTS_COUNT: int = 40
+_MAX_MODULE_IMPORTS_CHARS: int = 1200
+_MAX_CLASS_CONTEXT_CHARS: int = 600
 
 SYSTEM_INSTRUCTION: str = (
     "You are an expert Python test engineer generating robust, isolated pytest unit tests. "
@@ -58,6 +70,9 @@ class GenerationContext(BaseModel):
     existing_test_samples: Tuple[str, ...] = Field(default_factory=tuple)
     fixture_signatures: Tuple[str, ...] = Field(default_factory=tuple)
     mocking_style: Optional[str] = None
+    module_imports: Tuple[str, ...] = Field(default_factory=tuple)
+    enclosing_class_context: Optional[str] = None
+    canonical_import_hint: Optional[str] = None
     token_count: int = 0
 
 
@@ -100,11 +115,21 @@ class ContextAssembler:
         Assembles, sanitizes, and validates context for the given target symbol.
         Applies 3-tier pruning if token budget is exceeded.
         """
-        # 1. Resolve source code
+        # 1. Resolve source code (single confined read when repo_root is provided; GE-12)
+        module_source = self._read_module_source(target_symbol, repo_root)
         if source_code_override is not None:
             raw_source = source_code_override
+        elif module_source is not None:
+            raw_source = self._slice_symbol_source(module_source, target_symbol)
         else:
-            raw_source = self._extract_symbol_source(target_symbol, repo_root)
+            raw_source = self._fallback_symbol_source(target_symbol)
+
+        raw_imports: Tuple[str, ...] = ()
+        raw_class_ctx: Optional[str] = None
+        if module_source is not None:
+            raw_imports, raw_class_ctx = self._extract_ast_context(module_source, target_symbol)
+
+        raw_import_hint = self._build_canonical_import_hint(target_symbol, repo_root)
 
         # 2. Extract and format diff content relevant to target symbol
         diff_text = self._format_diff_content(target_symbol, diff_hunks, repo_root=repo_root)
@@ -114,6 +139,9 @@ class ContextAssembler:
         diff_content = mask_secrets(diff_text)
         dependencies = tuple(mask_secrets(d) for d in target_symbol.dependencies)
         test_samples = tuple(mask_secrets(s) for s in existing_test_samples)
+        module_imports = tuple(mask_secrets(imp) for imp in raw_imports)
+        enclosing_class_context = mask_secrets(raw_class_ctx) if raw_class_ctx else None
+        canonical_import_hint = mask_secrets(raw_import_hint) if raw_import_hint else None
         fixture_signatures, mocking_style = self._prepare_conventions(
             test_conventions=test_conventions,
             test_file_path=test_file_path,
@@ -128,6 +156,9 @@ class ContextAssembler:
             test_samples=test_samples,
             fixture_signatures=fixture_signatures,
             mocking_style=mocking_style,
+            module_imports=module_imports,
+            enclosing_class_context=enclosing_class_context,
+            canonical_import_hint=canonical_import_hint,
         )
 
     @staticmethod
@@ -184,14 +215,25 @@ class ContextAssembler:
             "(including tmp_path.write_text), shell execution, or network calls."
         )
 
-    def _extract_symbol_source(
+    @staticmethod
+    def _fallback_symbol_source(target_symbol: SymbolContract) -> str:
+        """Builds fallback stub from signature + docstring when disk read is unavailable."""
+        doc = f'    """{target_symbol.docstring}"""\n' if target_symbol.docstring else ""
+        return f"{target_symbol.signature}:\n{doc}    ..."
+
+    @staticmethod
+    def _slice_symbol_source(module_source: str, target_symbol: SymbolContract) -> str:
+        """Slices 1-indexed [start, end] lines for target_symbol from module_source."""
+        lines = module_source.splitlines()
+        start, end = target_symbol.line_range
+        return "\n".join(lines[max(0, start - 1) : end])
+
+    def _read_module_source(
         self, target_symbol: SymbolContract, repo_root: Optional[Path]
-    ) -> str:
-        """Reads target symbol source lines from disk if available, else signature."""
-        # Fail closed when no explicit repo_root is provided (GE-12 / A-19a Option A).
+    ) -> Optional[str]:
+        """Reads target module source if repo_root is provided and passes confinement (GE-12)."""
         if repo_root is None:
-            doc = f'    """{target_symbol.docstring}"""\n' if target_symbol.docstring else ""
-            return f"{target_symbol.signature}:\n{doc}    ..."
+            return None
 
         if not target_symbol.file_path.is_absolute():
             full_path = repo_root / target_symbol.file_path
@@ -200,17 +242,125 @@ class ContextAssembler:
 
         if is_safe_repo_file(repo_root, full_path):
             try:
-                lines = read_python_source(full_path).splitlines()
-                start, end = target_symbol.line_range
-                # line_range is 1-indexed [start, end]
-                symbol_lines = lines[max(0, start - 1) : end]
-                return "\n".join(symbol_lines)
+                return read_python_source(full_path)
             except (OSError, UnicodeDecodeError, LookupError, SyntaxError):
-                pass
+                return None
+        return None
 
-        # Fallback to signature + docstring
-        doc = f'    """{target_symbol.docstring}"""\n' if target_symbol.docstring else ""
-        return f"{target_symbol.signature}:\n{doc}    ..."
+    def _extract_symbol_source(
+        self, target_symbol: SymbolContract, repo_root: Optional[Path]
+    ) -> str:
+        """Reads target symbol source lines from disk if available, else signature."""
+        module_source = self._read_module_source(target_symbol, repo_root)
+        if module_source is not None:
+            return self._slice_symbol_source(module_source, target_symbol)
+        return self._fallback_symbol_source(target_symbol)
+
+    @staticmethod
+    def _format_init_signature(init_node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+        """Formats only the def __init__(...) signature line without the body."""
+        prefix = "async def" if isinstance(init_node, ast.AsyncFunctionDef) else "def"
+        args_src = ast.unparse(init_node.args)
+        ret_src = f" -> {ast.unparse(init_node.returns)}" if init_node.returns is not None else ""
+        return f"    {prefix} {init_node.name}({args_src}){ret_src}:"
+
+    @classmethod
+    def _extract_ast_context(
+        cls,
+        module_source: str,
+        target_symbol: SymbolContract,
+    ) -> Tuple[Tuple[str, ...], Optional[str]]:
+        """Statically extracts bounded top-level imports and enclosing class header/__init__."""
+        try:
+            tree = ast.parse(module_source)
+        except SyntaxError:
+            return (), None
+
+        # 1. Top-level imports in source order, deduplicated and bounded
+        seen: Set[str] = set()
+        imports: List[str] = []
+        total_chars = 0
+        for node in tree.body:
+            if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
+            stmt = ast.unparse(node).strip()
+            if not stmt or stmt in seen:
+                continue
+            if len(imports) >= _MAX_MODULE_IMPORTS_COUNT:
+                break
+            next_len = total_chars + len(stmt) + (1 if imports else 0)
+            if next_len > _MAX_MODULE_IMPORTS_CHARS:
+                break
+            seen.add(stmt)
+            imports.append(stmt)
+            total_chars = next_len
+
+        # 2. Enclosing class header + __init__ signature (strictly for METHOD targets)
+        class_ctx: Optional[str] = None
+        if target_symbol.symbol_type == SymbolType.METHOD:
+            target_line = target_symbol.line_range[0]
+            enclosing: Optional[ast.ClassDef] = None
+            for walk_node in ast.walk(tree):
+                if isinstance(walk_node, ast.ClassDef):
+                    end_line = walk_node.end_lineno if walk_node.end_lineno is not None else walk_node.lineno
+                    if walk_node.lineno <= target_line <= end_line:
+                        if enclosing is None or walk_node.lineno >= enclosing.lineno:
+                            enclosing = walk_node
+            if enclosing is not None:
+                if enclosing.bases:
+                    bases_str = ", ".join(ast.unparse(b) for b in enclosing.bases)
+                    header = f"class {enclosing.name}({bases_str}):"
+                else:
+                    header = f"class {enclosing.name}:"
+                lines = [header]
+                for child in enclosing.body:
+                    if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name == "__init__":
+                        lines.append(cls._format_init_signature(child))
+                        lines.append("        ...")
+                        break
+                joined = "\n".join(lines)
+                if len(joined) > _MAX_CLASS_CONTEXT_CHARS:
+                    joined = joined[: _MAX_CLASS_CONTEXT_CHARS - 3].rstrip() + "..."
+                class_ctx = joined
+
+        return tuple(imports), class_ctx
+
+    @classmethod
+    def _build_canonical_import_hint(
+        cls,
+        target_symbol: SymbolContract,
+        repo_root: Optional[Path],
+    ) -> Optional[str]:
+        """Builds a single deterministic Canonical Import hint for project-root imports."""
+        rel_norm = cls._normalize_rel_posix(target_symbol.file_path, repo_root)
+        if rel_norm is None:
+            return None
+
+        parts = rel_norm.split("/")
+        if len(parts) > 1 and parts[0] == "src":
+            parts = parts[1:]
+        if parts and parts[-1].endswith(".py"):
+            parts[-1] = parts[-1][:-3]
+        if parts and parts[-1] == "__init__":
+            parts = parts[:-1]
+        if not parts or not all(p.isidentifier() and not keyword.iskeyword(p) for p in parts):
+            return None
+
+        module_name = ".".join(parts)
+        qname = target_symbol.qualified_name
+        prefix = f"{module_name}."
+        remainder = qname[len(prefix) :] if qname.startswith(prefix) else qname
+        rem_parts = [p for p in remainder.split(".") if p]
+
+        if not rem_parts or rem_parts == ["__init__"]:
+            return f"Canonical Import: import {module_name}"
+
+        import_name = rem_parts[0]
+        if not import_name.isidentifier() or keyword.iskeyword(import_name):
+            return None
+        if import_name == module_name:
+            return f"Canonical Import: import {module_name}"
+        return f"Canonical Import: from {module_name} import {import_name}"
 
     @staticmethod
     def _normalize_rel_posix(path: Path, repo_root: Optional[Path] = None) -> Optional[str]:
@@ -271,69 +421,153 @@ class ContextAssembler:
         test_samples: Tuple[str, ...],
         fixture_signatures: Tuple[str, ...] = (),
         mocking_style: Optional[str] = None,
+        module_imports: Tuple[str, ...] = (),
+        enclosing_class_context: Optional[str] = None,
+        canonical_import_hint: Optional[str] = None,
     ) -> GenerationContext:
         """
-        Applies 3-tier pruning:
+        Applies deterministic progressive pruning:
         - Tier 1: Prune test samples, dependencies, fixture conventions, and mocking hint.
-        - Tier 2: Prune docstrings from source code.
+        - Tier 2a: Prune module_imports.
+        - Tier 2b: Prune enclosing_class_context.
+        - Tier 2c: Prune canonical_import_hint.
+        - Tier 2d: Prune docstrings from source code.
         - Tier 3: Core invariant (target symbol source + diff content).
         Raises ContextBudgetExceededError if minimal core exceeds budget.
         """
+        def _package(
+            src: str,
+            deps: Tuple[str, ...],
+            samples: Tuple[str, ...],
+            fixtures: Tuple[str, ...],
+            style: Optional[str],
+            mod_imps: Tuple[str, ...],
+            cls_ctx: Optional[str],
+            imp_hint: Optional[str],
+        ) -> Optional[GenerationContext]:
+            candidate_prompt = self._build_prompt_text(
+                target_symbol,
+                diff_content,
+                src,
+                deps,
+                samples,
+                fixtures,
+                style,
+                mod_imps,
+                cls_ctx,
+                imp_hint,
+            )
+            tokens = self.estimate_tokens(candidate_prompt)
+            if tokens <= self._max_token_budget:
+                return GenerationContext(
+                    target_symbol=target_symbol,
+                    diff_content=diff_content,
+                    source_code=src,
+                    dependencies=deps,
+                    existing_test_samples=samples,
+                    fixture_signatures=fixtures,
+                    mocking_style=style,
+                    module_imports=mod_imps,
+                    enclosing_class_context=cls_ctx,
+                    canonical_import_hint=imp_hint,
+                    token_count=tokens,
+                )
+            return None
+
         # Baseline full candidate
-        candidate_prompt = self._build_prompt_text(
-            target_symbol,
-            diff_content,
+        pkg = _package(
             source_code,
             dependencies,
             test_samples,
             fixture_signatures,
             mocking_style,
+            module_imports,
+            enclosing_class_context,
+            canonical_import_hint,
         )
-        total_tokens = self.estimate_tokens(candidate_prompt)
-
-        if total_tokens <= self._max_token_budget:
-            return GenerationContext(
-                target_symbol=target_symbol,
-                diff_content=diff_content,
-                source_code=source_code,
-                dependencies=dependencies,
-                existing_test_samples=test_samples,
-                fixture_signatures=fixture_signatures,
-                mocking_style=mocking_style,
-                token_count=total_tokens,
-            )
+        if pkg is not None:
+            return pkg
 
         # Tier 1 Pruning: Drop test samples, dependencies, and test conventions
         dependencies = ()
         test_samples = ()
         fixture_signatures = ()
         mocking_style = None
-        candidate_prompt = self._build_prompt_text(
-            target_symbol,
-            diff_content,
+        pkg = _package(
             source_code,
             dependencies,
             test_samples,
             fixture_signatures,
             mocking_style,
+            module_imports,
+            enclosing_class_context,
+            canonical_import_hint,
         )
-        total_tokens = self.estimate_tokens(candidate_prompt)
+        if pkg is not None:
+            return pkg
 
-        if total_tokens <= self._max_token_budget:
-            return GenerationContext(
-                target_symbol=target_symbol,
-                diff_content=diff_content,
-                source_code=source_code,
-                dependencies=dependencies,
-                existing_test_samples=test_samples,
-                fixture_signatures=fixture_signatures,
-                mocking_style=mocking_style,
-                token_count=total_tokens,
-            )
+        # Tier 2a Pruning: Drop module imports
+        module_imports = ()
+        pkg = _package(
+            source_code,
+            dependencies,
+            test_samples,
+            fixture_signatures,
+            mocking_style,
+            module_imports,
+            enclosing_class_context,
+            canonical_import_hint,
+        )
+        if pkg is not None:
+            return pkg
 
-        # Tier 2 Pruning: Prune docstrings from source code
+        # Tier 2b Pruning: Drop enclosing class context
+        enclosing_class_context = None
+        pkg = _package(
+            source_code,
+            dependencies,
+            test_samples,
+            fixture_signatures,
+            mocking_style,
+            module_imports,
+            enclosing_class_context,
+            canonical_import_hint,
+        )
+        if pkg is not None:
+            return pkg
+
+        # Tier 2c Pruning: Drop canonical import hint
+        canonical_import_hint = None
+        pkg = _package(
+            source_code,
+            dependencies,
+            test_samples,
+            fixture_signatures,
+            mocking_style,
+            module_imports,
+            enclosing_class_context,
+            canonical_import_hint,
+        )
+        if pkg is not None:
+            return pkg
+
+        # Tier 2d Pruning: Prune docstrings from source code
         source_code_no_docstrings = self._strip_docstrings(source_code)
-        candidate_prompt = self._build_prompt_text(
+        pkg = _package(
+            source_code_no_docstrings,
+            dependencies,
+            test_samples,
+            fixture_signatures,
+            mocking_style,
+            module_imports,
+            enclosing_class_context,
+            canonical_import_hint,
+        )
+        if pkg is not None:
+            return pkg
+
+        # Tier 3: Invariant Core Check
+        minimal_prompt = self._build_prompt_text(
             target_symbol,
             diff_content,
             source_code_no_docstrings,
@@ -341,23 +575,11 @@ class ContextAssembler:
             test_samples,
             fixture_signatures,
             mocking_style,
+            module_imports,
+            enclosing_class_context,
+            canonical_import_hint,
         )
-        total_tokens = self.estimate_tokens(candidate_prompt)
-
-        if total_tokens <= self._max_token_budget:
-            return GenerationContext(
-                target_symbol=target_symbol,
-                diff_content=diff_content,
-                source_code=source_code_no_docstrings,
-                dependencies=dependencies,
-                existing_test_samples=test_samples,
-                fixture_signatures=fixture_signatures,
-                mocking_style=mocking_style,
-                token_count=total_tokens,
-            )
-
-        # Tier 3: Invariant Core Check
-        # Even with minimal source and diff, the budget is exceeded
+        total_tokens = self.estimate_tokens(minimal_prompt)
         raise ContextBudgetExceededError(
             f"Context budget exceeded: minimal core requires {total_tokens} tokens, "
             f"exceeding ceiling of {self._max_token_budget}."
@@ -379,15 +601,26 @@ class ContextAssembler:
         test_samples: Tuple[str, ...],
         fixture_signatures: Tuple[str, ...] = (),
         mocking_style: Optional[str] = None,
+        module_imports: Tuple[str, ...] = (),
+        enclosing_class_context: Optional[str] = None,
+        canonical_import_hint: Optional[str] = None,
     ) -> str:
         """Constructs full prompt representation for token estimation."""
         parts = [
             f"Target Symbol: {target_symbol.qualified_name} ({target_symbol.symbol_type.value})",
             f"Signature: {target_symbol.signature}",
             f"Source File: {target_symbol.file_path}",
+        ]
+        if canonical_import_hint:
+            parts.append(canonical_import_hint)
+        if module_imports:
+            parts.append("Module Imports:\n" + "\n".join(module_imports))
+        if enclosing_class_context:
+            parts.append(f"Enclosing Class:\n{enclosing_class_context}")
+        parts.extend([
             f"Source Code:\n{source_code}",
             f"Unified Diff:\n{diff_content}",
-        ]
+        ])
         if dependencies:
             parts.append(f"Dependencies:\n" + "\n".join(f"- {d}" for d in dependencies))
         mock_guidance = self._format_mocking_guidance(mocking_style)
@@ -411,4 +644,7 @@ class ContextAssembler:
             context.existing_test_samples,
             context.fixture_signatures,
             context.mocking_style,
+            context.module_imports,
+            context.enclosing_class_context,
+            context.canonical_import_hint,
         )
