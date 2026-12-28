@@ -14,7 +14,7 @@ from agentic_test.core.models import (
     SymbolContract,
     SymbolType,
 )
-from agentic_test.generation.context import ContextAssembler
+from agentic_test.generation.context import ContextAssembler, SYSTEM_INSTRUCTION
 
 
 def _make_symbol(file_path: str, name: str = "pkg.mod.fn") -> SymbolContract:
@@ -302,10 +302,12 @@ def test_ge03_part2_large_imports_and_class_truncated_preserving_target_source(t
         dependencies=(),
         is_affected=True,
     )
-    assembler = ContextAssembler(max_token_budget=180)
+    sys_tokens = ContextAssembler().estimate_tokens(SYSTEM_INSTRUCTION)
+    budget = 59 + sys_tokens
+    assembler = ContextAssembler(max_token_budget=budget)
     ctx = assembler.assemble(target_symbol=sym, repo_root=tmp_path)
 
-    assert ctx.token_count <= 180
+    assert ctx.token_count <= budget
     assert "return 99999" in ctx.source_code
     assert len(ctx.module_imports) == 0
 

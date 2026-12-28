@@ -23,8 +23,26 @@ from agentic_test.generation.context import (
     SYSTEM_INSTRUCTION,
     mask_secrets,
 )
-from agentic_test.generation.exceptions import ContextBudgetExceededError
+from unittest.mock import MagicMock, patch
+import httpx
+from litellm.exceptions import (
+    AuthenticationError,
+    BadRequestError,
+    ContentPolicyViolationError,
+    ContextWindowExceededError,
+    PermissionDeniedError,
+    UnsupportedParamsError,
+)
+from pydantic import SecretStr
+
+from agentic_test.generation.exceptions import (
+    ContextBudgetExceededError,
+    LLMNonRetryableRequestError,
+    SchemaValidationError,
+)
+from agentic_test.generation.litellm_service import LiteLLMService, RunBudgetTracker
 from agentic_test.generation.mock_llm import MockLLMService
+from agentic_test.generation.schemas import CandidateSynthesisSchema
 from agentic_test.generation.service import GenerationService
 
 
@@ -290,7 +308,9 @@ def test_ge07_system_instruction_counted_in_budget() -> None:
 
 def test_ge07_repair_prompt_ceiling_masks_before_truncation() -> None:
     """Repair prompt masks secrets BEFORE truncating so no secret fragment leaks at the cut."""
-    assembler = ContextAssembler(max_token_budget=200)
+    sys_tokens = ContextAssembler().estimate_tokens(SYSTEM_INSTRUCTION)
+    budget = 79 + sys_tokens
+    assembler = ContextAssembler(max_token_budget=budget)
     svc = GenerationService(llm_service=MockLLMService(), context_assembler=assembler)
     # Place a long secret right where naive truncation would slice it
     boundary_secret = "sk-live-STRADDLESECRET9876543210ABCDEF"
@@ -307,7 +327,7 @@ def test_ge07_repair_prompt_ceiling_masks_before_truncation() -> None:
     assert "STRADDLESECRET" not in prompt
     assert "sk-live-" not in prompt
     total_tokens = assembler.estimate_tokens(SYSTEM_INSTRUCTION) + assembler.estimate_tokens(prompt)
-    assert total_tokens <= 200
+    assert total_tokens <= budget
 
 
 def test_ge07_guard_tiny_budget_still_raises() -> None:
@@ -391,3 +411,392 @@ def test_ge06_pem_and_url_rules_idempotent() -> None:
     once = mask_secrets(raw)
     twice = mask_secrets(once)
     assert once == twice
+
+
+# ---------------------------------------------------------------------------
+# GEN-WP-05 (GE-04, OD-GE-03, remaining GE-05 commit 3/3)
+# ---------------------------------------------------------------------------
+
+
+def _make_plan(*symbols: SymbolContract) -> ExecutionPlan:
+    return ExecutionPlan(
+        plan_id="plan-wp05-c3",
+        route=WorkflowRoute.ROUTE_TO_TEST_GENERATION,
+        target_symbols=tuple(symbols),
+        existing_tests_to_run=(),
+        rationale="GE-04 test plan",
+        decision_hash="hash-wp05-c3",
+    )
+
+
+def _httpx_resp(status: int, text: str = "error") -> httpx.Response:
+    return httpx.Response(status, text=text, request=httpx.Request("POST", "https://api.example.invalid/v1"))
+
+
+def _ok_json(name: str = "fn") -> str:
+    return (
+        '{"imports":["from pkg.mod import ' + name + '"],'
+        '"test_code":"def test_' + name + '():\\n    assert True\\n",'
+        '"rationale":"ok","mock_targets":[]}'
+    )
+
+
+def _make_completion_resp(content: str) -> MagicMock:
+    resp = MagicMock()
+    choice = MagicMock()
+    choice.finish_reason = "stop"
+    choice.message.content = content
+    choice.message.refusal = None
+    resp.choices = [choice]
+    return resp
+
+
+def test_ge04_bare_module_import_triggers_repair() -> None:
+    """Bare module name in imports (e.g. 'pytest') fails structure check and triggers repair."""
+    bad = CandidateSynthesisSchema(
+        imports=("pytest",),
+        test_code="def test_fn():\n    assert True\n",
+        rationale="bad import",
+    )
+    good = CandidateSynthesisSchema(
+        imports=("import pytest",),
+        test_code="def test_fn():\n    assert True\n",
+        rationale="ok",
+    )
+    mock_llm = MockLLMService(canned_responses=[bad, good])
+    cands = GenerationService(llm_service=mock_llm).generate(_make_plan(_make_symbol()))
+
+    assert mock_llm.call_count == 2
+    assert cands[0].validation_status == ValidationStatus.PENDING
+    assert cands[0].retry_count == 1
+
+
+def test_ge04_non_import_statement_in_imports_triggers_repair() -> None:
+    """Non-import statement in imports (e.g. 'x = 1') fails structure check and triggers repair."""
+    bad = CandidateSynthesisSchema(
+        imports=("x = 1",),
+        test_code="def test_fn():\n    assert True\n",
+        rationale="bad import",
+    )
+    good = CandidateSynthesisSchema(
+        imports=("import pytest",),
+        test_code="def test_fn():\n    assert True\n",
+        rationale="ok",
+    )
+    mock_llm = MockLLMService(canned_responses=[bad, good])
+    cands = GenerationService(llm_service=mock_llm).generate(_make_plan(_make_symbol()))
+
+    assert mock_llm.call_count == 2
+    assert cands[0].validation_status == ValidationStatus.PENDING
+
+
+@pytest.mark.parametrize("code", ["", "   \n", "def helper():\n    return 1\n"])
+def test_ge04_empty_or_helper_only_code_triggers_repair(code: str) -> None:
+    """Empty or helper-only test_code with zero collectable test_* triggers repair."""
+    bad = CandidateSynthesisSchema(imports=(), test_code=code, rationale="no tests")
+    good = CandidateSynthesisSchema(
+        imports=(),
+        test_code="def test_ok():\n    assert True\n",
+        rationale="ok",
+    )
+    mock_llm = MockLLMService(canned_responses=[bad, good])
+    cands = GenerationService(llm_service=mock_llm).generate(_make_plan(_make_symbol()))
+
+    assert mock_llm.call_count == 2
+    assert cands[0].validation_status == ValidationStatus.PENDING
+
+
+def test_ge04_test_class_and_async_test_accepted() -> None:
+    """Guard: Test* class with test_* methods and top-level async def test_* are accepted."""
+    cls_cand = CandidateSynthesisSchema(
+        imports=(),
+        test_code="class TestFn:\n    def test_case(self):\n        assert True\n",
+        rationale="class test",
+    )
+    async_cand = CandidateSynthesisSchema(
+        imports=(),
+        test_code="async def test_async_case():\n    assert True\n",
+        rationale="async test",
+    )
+    mock_llm = MockLLMService(canned_responses=[cls_cand, async_cand])
+    s1 = _make_symbol()
+    s2 = _make_symbol()
+    cands = GenerationService(llm_service=mock_llm).generate(_make_plan(s1, s2))
+
+    assert mock_llm.call_count == 2
+    assert all(c.validation_status == ValidationStatus.PENDING for c in cands)
+    assert all(c.retry_count == 0 for c in cands)
+
+
+def test_ge04_outer_markdown_fence_stripped_from_test_code() -> None:
+    """Outer Markdown code fence around test_code is stripped cleanly."""
+    fenced = CandidateSynthesisSchema(
+        imports=(),
+        test_code="```python\ndef test_fenced():\n    assert True\n```",
+        rationale="fenced",
+    )
+    mock_llm = MockLLMService(canned_responses=[fenced])
+    cands = GenerationService(llm_service=mock_llm).generate(_make_plan(_make_symbol()))
+
+    assert cands[0].validation_status == ValidationStatus.PENDING
+    assert "```" not in cands[0].candidate_code
+    assert "def test_fenced():" in cands[0].candidate_code
+
+
+def test_ge04_syntax_error_still_exhausts_repairs() -> None:
+    """Guard: SyntaxError still triggers R_MAX_REPAIRS and quarantines with EXHAUSTED_GENERATION_REPAIRS."""
+    broken = CandidateSynthesisSchema(imports=(), test_code="def broken(:", rationale="bad")
+    mock_llm = MockLLMService(canned_responses=[broken, broken, broken])
+    cands = GenerationService(llm_service=mock_llm).generate(_make_plan(_make_symbol()))
+
+    assert mock_llm.call_count == 3
+    assert cands[0].validation_status == ValidationStatus.QUARANTINED
+    assert cands[0].quarantine_reason == "EXHAUSTED_GENERATION_REPAIRS"
+
+
+@pytest.mark.parametrize(
+    ("imp", "body"),
+    [
+        (("import os",), "def test_a():\n    assert True\n"),
+        (("import os.path",), "def test_a():\n    assert True\n"),
+        (("from os import path",), "def test_a():\n    assert True\n"),
+        (("import sys",), "def test_a():\n    assert True\n"),
+        (("import subprocess",), "def test_a():\n    assert True\n"),
+        ((), "def test_a(tmp_path):\n    (tmp_path / 'f').write_text('x')\n"),
+    ],
+)
+def test_od_ge03_advisory_screening_flags_denylist_and_repairs(
+    imp: tuple[str, ...], body: str
+) -> None:
+    """Each Gate-2 denylist entry triggers an internal repair on the next attempt."""
+    flagged = CandidateSynthesisSchema(imports=imp, test_code=body, rationale="bad")
+    clean = CandidateSynthesisSchema(
+        imports=("import pytest",),
+        test_code="def test_a():\n    assert True\n",
+        rationale="clean",
+    )
+    mock_llm = MockLLMService(canned_responses=[flagged, clean])
+    cands = GenerationService(llm_service=mock_llm).generate(_make_plan(_make_symbol()))
+
+    assert mock_llm.call_count == 2
+    assert cands[0].validation_status == ValidationStatus.PENDING
+    assert cands[0].retry_count == 1
+    assert "=== REPAIR INSTRUCTION ===" in mock_llm.calls[1]["prompt"]
+
+
+def test_od_ge03_allowed_imports_not_flagged() -> None:
+    """Allowed imports (pytest, unittest.mock, typing, target module) are never flagged."""
+    ok = CandidateSynthesisSchema(
+        imports=(
+            "import pytest",
+            "from unittest.mock import MagicMock",
+            "from typing import Optional",
+            "from pkg.mod import fn",
+        ),
+        test_code="def test_ok():\n    assert True\n",
+        rationale="ok",
+    )
+    mock_llm = MockLLMService(canned_responses=[ok])
+    cands = GenerationService(llm_service=mock_llm).generate(_make_plan(_make_symbol()))
+
+    assert mock_llm.call_count == 1
+    assert cands[0].validation_status == ValidationStatus.PENDING
+    assert cands[0].retry_count == 0
+
+
+def test_od_ge03_screening_exhaustion_passes_through_without_quarantine() -> None:
+    """When R_MAX_REPAIRS exhausts with only advisory Gate-2 findings, candidate is PENDING (not QUARANTINED)."""
+    flagged = CandidateSynthesisSchema(
+        imports=("import os",),
+        test_code="def test_a():\n    assert True\n",
+        rationale="flagged",
+    )
+    mock_llm = MockLLMService(canned_responses=[flagged, flagged, flagged])
+    cands = GenerationService(llm_service=mock_llm).generate(_make_plan(_make_symbol()))
+
+    assert mock_llm.call_count == 3  # Same R_MAX_REPAIRS=2 budget, zero extra LLM calls
+    assert cands[0].validation_status == ValidationStatus.PENDING
+    assert cands[0].quarantine_reason is None
+    assert cands[0].retry_count == 2
+
+
+def test_od_ge03_drift_guard_matches_validation_gate2_lists() -> None:
+    """Drift guard: advisory denylist stays a subset of Validation Gate-2 constants."""
+    from agentic_test.generation.service import (
+        ADVISORY_GATE2_FORBIDDEN_MODULES,
+        ADVISORY_GATE2_FORBIDDEN_WRITE_METHODS,
+    )
+    from agentic_test.validation.security import (
+        FORBIDDEN_MODULES,
+        FORBIDDEN_WRITE_METHODS,
+    )
+
+    assert ADVISORY_GATE2_FORBIDDEN_MODULES.issubset(FORBIDDEN_MODULES)
+    assert ADVISORY_GATE2_FORBIDDEN_WRITE_METHODS.issubset(FORBIDDEN_WRITE_METHODS)
+
+
+def test_ge04_litellm_strips_outer_json_code_fence() -> None:
+    """LiteLLMService strips outer Markdown JSON code fence before model_validate_json."""
+    llm = LiteLLMService(api_key=SecretStr("sk-dummy"), allow_external_transmission=True)
+    fenced_resp = _make_completion_resp("```json\n" + _ok_json("fn") + "\n```")
+    with patch("litellm.completion", return_value=fenced_resp):
+        parsed = llm.generate_structured("prompt", "sys", CandidateSynthesisSchema)
+
+    assert isinstance(parsed, CandidateSynthesisSchema)
+    assert "def test_fn():" in parsed.test_code
+
+
+def test_ge04_litellm_strict_schema_rejected_falls_back_once_and_remembers() -> None:
+    """Strict json_schema rejection falls back once to json_object, counts budget, and remembers mode."""
+    tracker = RunBudgetTracker(max_requests=5)
+    llm = LiteLLMService(
+        api_key=SecretStr("sk-dummy"),
+        allow_external_transmission=True,
+        budget_tracker=tracker,
+        max_retries=2,
+    )
+    reject_err = BadRequestError(
+        message="response_format json_schema is not supported",
+        llm_provider="openai",
+        model="gpt-4o-mini",
+        response=_httpx_resp(400),
+    )
+    ok_resp = _make_completion_resp(_ok_json("fn"))
+
+    with patch("litellm.completion", side_effect=[reject_err, ok_resp, ok_resp]) as mock_completion:
+        r1 = llm.generate_structured("p1", "sys", CandidateSynthesisSchema)
+        r2 = llm.generate_structured("p2", "sys", CandidateSynthesisSchema)
+
+    assert isinstance(r1, CandidateSynthesisSchema)
+    assert isinstance(r2, CandidateSynthesisSchema)
+    # Call 1: strict rejected; Call 2: json_object ok; Call 3: remembered json_object directly!
+    assert mock_completion.call_count == 3
+    assert tracker.total_requests == 3
+    assert mock_completion.call_args_list[0].kwargs["response_format"]["type"] == "json_schema"
+    assert mock_completion.call_args_list[1].kwargs["response_format"]["type"] == "json_object"
+    assert mock_completion.call_args_list[2].kwargs["response_format"]["type"] == "json_object"
+
+
+def test_ge04_litellm_other_4xx_not_retried_and_no_fallback() -> None:
+    """Non-schema 4xx error fails on attempt 1 with no retry and no json_object fallback."""
+    llm = LiteLLMService(
+        api_key=SecretStr("sk-dummy"),
+        allow_external_transmission=True,
+        max_retries=2,
+    )
+    other_err = BadRequestError(
+        message="malformed request payload LEAK_SECRET_TEXT",
+        llm_provider="openai",
+        model="gpt-4o-mini",
+        response=_httpx_resp(400),
+    )
+    with patch("litellm.completion", side_effect=other_err) as mock_completion:
+        with pytest.raises(LLMNonRetryableRequestError) as exc_info:
+            llm.generate_structured("prompt", "sys", CandidateSynthesisSchema)
+
+    assert mock_completion.call_count == 1
+    assert "LEAK_SECRET_TEXT" not in str(exc_info.value)
+
+
+def test_ge05_remaining_system_instruction_explicit_gate2_prohibitions() -> None:
+    """SYSTEM_INSTRUCTION explicitly prohibits os, sys, subprocess, file writes, network and names no mocking lib."""
+    for term in ("os", "sys", "subprocess", "in-memory fakes"):
+        assert term in SYSTEM_INSTRUCTION
+    for forbidden in ("unittest.mock", "pytest-mock", "monkeypatch", "mocker", "MagicMock"):
+        assert forbidden not in SYSTEM_INSTRUCTION
+
+
+class _CustomBadRequestSubclass(BadRequestError):
+    """Test-defined BadRequestError subclass that must never trigger fallback."""
+
+
+@pytest.mark.parametrize("keyword", ["response_format", "json_schema", "strict"])
+def test_ge04_context_window_exceeded_never_triggers_fallback(keyword: str) -> None:
+    """ContextWindowExceededError (BadRequestError subclass) must fail closed on attempt 1."""
+    llm = LiteLLMService(api_key=SecretStr("sk-dummy"), allow_external_transmission=True, max_retries=2)
+    err = ContextWindowExceededError(
+        message=f"context too long for {keyword}",
+        llm_provider="openai",
+        model="gpt-4o-mini",
+        response=_httpx_resp(400),
+    )
+    with patch("litellm.completion", side_effect=err) as mock_completion:
+        with pytest.raises(LLMNonRetryableRequestError):
+            llm.generate_structured("prompt", "sys", CandidateSynthesisSchema)
+    assert mock_completion.call_count == 1
+    assert llm._response_format_mode == "json_schema"
+
+
+@pytest.mark.parametrize("keyword", ["response_format", "json_schema", "strict"])
+def test_ge04_content_policy_violation_never_triggers_fallback(keyword: str) -> None:
+    """ContentPolicyViolationError (BadRequestError subclass) must fail closed on attempt 1."""
+    llm = LiteLLMService(api_key=SecretStr("sk-dummy"), allow_external_transmission=True, max_retries=2)
+    err = ContentPolicyViolationError(
+        message=f"policy blocked {keyword}",
+        llm_provider="openai",
+        model="gpt-4o-mini",
+        response=_httpx_resp(400),
+    )
+    with patch("litellm.completion", side_effect=err) as mock_completion:
+        with pytest.raises(LLMNonRetryableRequestError):
+            llm.generate_structured("prompt", "sys", CandidateSynthesisSchema)
+    assert mock_completion.call_count == 1
+    assert llm._response_format_mode == "json_schema"
+
+
+def test_ge04_custom_bad_request_subclass_never_triggers_fallback() -> None:
+    """Any test-defined subclass of BadRequestError must fail closed with no fallback."""
+    llm = LiteLLMService(api_key=SecretStr("sk-dummy"), allow_external_transmission=True, max_retries=2)
+    err = _CustomBadRequestSubclass(
+        message="unsupported response_format json_schema strict",
+        llm_provider="openai",
+        model="gpt-4o-mini",
+        response=_httpx_resp(400),
+    )
+    with patch("litellm.completion", side_effect=err) as mock_completion:
+        with pytest.raises(LLMNonRetryableRequestError):
+            llm.generate_structured("prompt", "sys", CandidateSynthesisSchema)
+    assert mock_completion.call_count == 1
+    assert llm._response_format_mode == "json_schema"
+
+
+@pytest.mark.parametrize("mode", ["auth", "perm"])
+def test_ge04_auth_and_permission_with_keywords_never_trigger_fallback(mode: str) -> None:
+    """AuthenticationError and PermissionDeniedError abort run without fallback."""
+    from agentic_test.generation.exceptions import LLMRunAbortError
+
+    llm = LiteLLMService(api_key=SecretStr("sk-dummy"), allow_external_transmission=True, max_retries=2)
+    if mode == "auth":
+        err: Exception = AuthenticationError(
+            message="response_format json_schema strict",
+            llm_provider="openai",
+            model="gpt-4o-mini",
+        )
+    else:
+        err = PermissionDeniedError(
+            message="response_format json_schema strict",
+            llm_provider="openai",
+            model="gpt-4o-mini",
+            response=_httpx_resp(403),
+        )
+    with patch("litellm.completion", side_effect=err) as mock_completion:
+        with pytest.raises(LLMRunAbortError):
+            llm.generate_structured("prompt", "sys", CandidateSynthesisSchema)
+    assert mock_completion.call_count == 1
+    assert llm._response_format_mode == "json_schema"
+
+
+def test_ge04_guard_unsupported_params_error_falls_back_once() -> None:
+    """Guard: exact UnsupportedParamsError about response_format falls back once."""
+    llm = LiteLLMService(api_key=SecretStr("sk-dummy"), allow_external_transmission=True, max_retries=2)
+    err = UnsupportedParamsError(
+        message="unsupported response_format parameter",
+        llm_provider="openai",
+        model="gpt-4o-mini",
+        response=_httpx_resp(400),
+    )
+    with patch("litellm.completion", side_effect=[err, _make_completion_resp(_ok_json("fn"))]) as mock_completion:
+        parsed = llm.generate_structured("prompt", "sys", CandidateSynthesisSchema)
+    assert isinstance(parsed, CandidateSynthesisSchema)
+    assert mock_completion.call_count == 2
+    assert llm._response_format_mode == "json_object"

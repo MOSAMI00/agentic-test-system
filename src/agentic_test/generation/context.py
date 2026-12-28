@@ -35,6 +35,7 @@ SYSTEM_INSTRUCTION: str = (
     "Adhere strictly to standard pytest conventions and follow the repository mocking style guidance provided in the prompt (or in-memory fixtures). "
     "Each item in 'imports' must be a valid, complete Python import statement starting with 'import ' or 'from '. "
     "Never generate direct filesystem write operations, shell commands, or network calls. "
+    "Do not import os, sys, or subprocess, do not write files, and do not use the network; use in-memory fakes. "
     "Output must conform strictly to the required structured schema."
 )
 

@@ -3,7 +3,9 @@ LiteLLM adapter service implementing LLMService protocol for cognitive synthesis
 Stage 3 Section 4.4.2.3 Listing 4.3 and Iteration 1.4 Component Architecture.
 """
 
+import json
 import os
+import re
 from typing import Any, Dict, List, Optional, Tuple, Type, TypeVar, Union
 
 # Enforce local offline cost map and disable background telemetry before import
@@ -42,6 +44,26 @@ _NON_RETRYABLE_CLIENT_ERRORS = (
     UnsupportedParamsError,
     ContentPolicyViolationError,
 )
+
+_OUTER_JSON_FENCE_RE = re.compile(
+    r"^\s*```(?:json)?\s*\r?\n(.*?)\r?\n```\s*$",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def _strip_outer_json_fence(content: str) -> str:
+    """Strips a single outer Markdown JSON code fence if present."""
+    match = _OUTER_JSON_FENCE_RE.match(content)
+    return match.group(1) if match else content
+
+
+def _is_strict_schema_rejection(err: Exception) -> bool:
+    """Returns True narrowly when exact BadRequestError or UnsupportedParamsError rejects response_format."""
+    if type(err) not in (BadRequestError, UnsupportedParamsError):
+        return False
+    msg = str(err).lower()
+    return "response_format" in msg or "json_schema" in msg or "strict" in msg
+
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -113,6 +135,7 @@ class LiteLLMService(LLMService):
         )
         self._max_retries: int = max_retries
         self._timeout: float = timeout
+        self._response_format_mode: str = "json_schema"
 
         # Suppress LiteLLM console output and telemetry
         litellm.telemetry = False
@@ -220,22 +243,38 @@ class LiteLLMService(LLMService):
         api_key_str = self._resolve_api_key()
 
         # 3. Payload Construction
-        messages = [
-            {"role": "system", "content": system_instruction},
-            {"role": "user", "content": prompt},
-        ]
-        response_format = {
-            "type": "json_schema",
-            "json_schema": {
-                "name": response_schema.__name__,
-                "schema": response_schema.model_json_schema(),
-                "strict": True,
-            },
-        }
+        def _build_messages_and_format(mode: str) -> Tuple[List[Dict[str, str]], Dict[str, Any]]:
+            if mode == "json_object":
+                schema_hint = json.dumps(response_schema.model_json_schema())
+                user_content = (
+                    f"{prompt}\n\n"
+                    f"Respond with a single JSON object matching this schema:\n{schema_hint}"
+                )
+                fmt: Dict[str, Any] = {"type": "json_object"}
+            else:
+                user_content = prompt
+                fmt = {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": response_schema.__name__,
+                        "schema": response_schema.model_json_schema(),
+                        "strict": True,
+                    },
+                }
+            return (
+                [
+                    {"role": "system", "content": system_instruction},
+                    {"role": "user", "content": user_content},
+                ],
+                fmt,
+            )
+
+        messages, response_format = _build_messages_and_format(self._response_format_mode)
 
         # 4. Dispatch with Pre-flight Counting and Bounded Transport Retries
         attempts = 0
         max_attempts = 1 + self._max_retries
+        fallback_used = self._response_format_mode == "json_object"
         response: Any = None
 
         while attempts < max_attempts:
@@ -262,6 +301,18 @@ class LiteLLMService(LLMService):
                     f"Provider authentication/permission failure for model '{self._model}' (HTTP {status})."
                 ) from None
             except _NON_RETRYABLE_CLIENT_ERRORS as err:
+                if (
+                    self._response_format_mode == "json_schema"
+                    and not fallback_used
+                    and _is_strict_schema_rejection(err)
+                ):
+                    # Remember json_object fallback for this service instance; try once.
+                    self._response_format_mode = "json_object"
+                    fallback_used = True
+                    messages, response_format = _build_messages_and_format("json_object")
+                    if attempts >= max_attempts:
+                        max_attempts += 1
+                    continue
                 status = getattr(err, "status_code", 400)
                 raise LLMNonRetryableRequestError(
                     f"Non-retryable client error for model '{self._model}' ({type(err).__name__}, HTTP {status})."
@@ -311,9 +362,10 @@ class LiteLLMService(LLMService):
         if not content or not content.strip():
             raise SchemaValidationError("LLM response contained empty content.")
 
-        # Local Pydantic schema validation
+        # Local Pydantic schema validation (strip outer Markdown JSON fence first)
+        cleaned_content = _strip_outer_json_fence(content)
         try:
-            return response_schema.model_validate_json(content)
+            return response_schema.model_validate_json(cleaned_content)
         except Exception as err:
             raise SchemaValidationError(
                 f"LLM response failed schema validation for {response_schema.__name__}: {err}"

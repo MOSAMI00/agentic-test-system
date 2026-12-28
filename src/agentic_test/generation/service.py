@@ -8,7 +8,7 @@ import hashlib
 import re
 import uuid
 from pathlib import Path
-from typing import List, Optional, Sequence, Set
+from typing import FrozenSet, List, Optional, Sequence, Set
 
 from agentic_test.core.models import (
     DiffHunk,
@@ -39,6 +39,18 @@ from agentic_test.generation.schemas import CandidateSynthesisSchema
 R_MAX_REPAIRS: int = 2
 REPAIR_PROMPT_TOKEN_CEILING: int = DEFAULT_MAX_TOKEN_BUDGET
 _TRUNCATION_MARKER: str = "[TRUNCATED]"
+
+# OD-GE-03: Advisory Gate-2 pre-validation screening denylist (AST-only, never rejects).
+ADVISORY_GATE2_FORBIDDEN_MODULES: FrozenSet[str] = frozenset({"os", "sys", "subprocess"})
+ADVISORY_GATE2_FORBIDDEN_WRITE_METHODS: FrozenSet[str] = frozenset({"write_text", "write_bytes"})
+
+_OUTER_FENCE_RE = re.compile(r"^\s*```(?:python|py)?\s*\r?\n(.*?)\r?\n```\s*$", re.DOTALL | re.IGNORECASE)
+
+
+def _strip_outer_code_fence(code: str) -> str:
+    """Strips a single outer Markdown triple-backtick code fence if present."""
+    match = _OUTER_FENCE_RE.match(code)
+    return match.group(1) if match else code
 _MAX_TEST_STEM_LEN: int = 120
 _NON_ASCII_IDENT_RE = re.compile(r"[^A-Za-z0-9_]")
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
@@ -161,13 +173,26 @@ class GenerationService:
                     system_instruction=SYSTEM_INSTRUCTION,
                     response_schema=CandidateSynthesisSchema,
                 )
-                last_code = synthesis.test_code
+                last_code = _strip_outer_code_fence(synthesis.test_code)
                 last_imports = tuple(synthesis.imports)
 
-                # Internal quick syntax check
-                self._verify_syntax(last_code, last_imports)
+                # Hard structural verification (GE-04)
+                parsed_tree = self._verify_candidate_structure(last_code, last_imports)
 
-                # Successfully synthesized and syntactically valid
+                # Advisory Gate-2 AST screening (OD-GE-03): triggers repair, never quarantines.
+                advisory_findings = self._screen_advisory_gate2(parsed_tree)
+                if advisory_findings and repair_count < R_MAX_REPAIRS:
+                    repair_count += 1
+                    last_error_message = mask_secrets("\n".join(advisory_findings))
+                    current_prompt = self._build_repair_prompt(
+                        initial_prompt=initial_prompt,
+                        previous_code=last_code,
+                        error_message=last_error_message,
+                        attempt_number=repair_count,
+                    )
+                    continue
+
+                # Syntactically & structurally valid (or exhausted only advisory findings)
                 return TestCandidate(
                     candidate_id=candidate_id,
                     run_id=run_id,
@@ -224,10 +249,75 @@ class GenerationService:
                     attempt_number=repair_count,
                 )
 
-    def _verify_syntax(self, code: str, imports: tuple[str, ...]) -> None:
-        """Verifies candidate code forms valid Python syntax."""
+    def _verify_candidate_structure(self, code: str, imports: tuple[str, ...]) -> ast.Module:
+        """
+        Verifies candidate imports and test_code form valid, pytest-collectable Python (GE-04).
+        Raises SyntaxError on any structural or syntax defect.
+        """
+        for entry in imports:
+            stripped = entry.strip()
+            if not stripped:
+                continue
+            imp_tree = ast.parse(stripped)
+            if not imp_tree.body or not all(
+                isinstance(stmt, (ast.Import, ast.ImportFrom)) for stmt in imp_tree.body
+            ):
+                raise SyntaxError(
+                    f"Invalid import entry '{stripped}': must be an 'import' or 'from ... import' statement."
+                )
+
         combined_source = "\n".join(imports) + "\n\n" + code
-        ast.parse(combined_source)
+        full_tree = ast.parse(combined_source)
+
+        code_tree = ast.parse(code)
+        has_collectable = False
+        for node in code_tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+                has_collectable = True
+                break
+            if isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+                if any(
+                    isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and item.name.startswith("test_")
+                    for item in node.body
+                ):
+                    has_collectable = True
+                    break
+
+        if not has_collectable:
+            raise SyntaxError(
+                "Candidate defines no pytest-collectable test_* function or Test* class method."
+            )
+
+        return full_tree
+
+    @staticmethod
+    def _screen_advisory_gate2(tree: ast.Module) -> List[str]:
+        """
+        Pure AST advisory Gate-2 pre-screen (OD-GE-03).
+        Flags only ADVISORY_GATE2_FORBIDDEN_MODULES and ADVISORY_GATE2_FORBIDDEN_WRITE_METHODS.
+        """
+        findings: List[str] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root = alias.name.split(".")[0]
+                    if root in ADVISORY_GATE2_FORBIDDEN_MODULES:
+                        findings.append(
+                            f"Remove forbidden import '{alias.name}' and use in-memory fakes."
+                        )
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                root = node.module.split(".")[0]
+                if root in ADVISORY_GATE2_FORBIDDEN_MODULES:
+                    findings.append(
+                        f"Remove forbidden import from '{node.module}' and use in-memory fakes."
+                    )
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                if node.func.attr in ADVISORY_GATE2_FORBIDDEN_WRITE_METHODS:
+                    findings.append(
+                        f"Remove forbidden filesystem write call '.{node.func.attr}()' and use in-memory fakes."
+                    )
+        return findings
 
     def _build_repair_prompt(
         self,
