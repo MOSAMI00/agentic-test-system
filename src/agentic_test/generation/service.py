@@ -4,9 +4,11 @@ Iteration 1.4 Component Architecture.
 """
 
 import ast
+import hashlib
+import re
 import uuid
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import List, Optional, Sequence, Set
 
 from agentic_test.core.models import (
     DiffHunk,
@@ -33,6 +35,28 @@ from agentic_test.generation.schemas import CandidateSynthesisSchema
 
 
 R_MAX_REPAIRS: int = 2
+_MAX_TEST_STEM_LEN: int = 120
+_NON_ASCII_IDENT_RE = re.compile(r"[^A-Za-z0-9_]")
+_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+
+
+def _sanitize_path_segment(raw: str, fallback: str) -> str:
+    """Sanitizes a string to an ASCII-safe identifier segment containing only [A-Za-z0-9_]."""
+    cleaned = _NON_ASCII_IDENT_RE.sub("_", raw).strip("_")
+    return cleaned if cleaned else fallback
+
+
+def _cap_test_stem(base_stem: str, suffix: str, digest: str) -> str:
+    """Deterministically caps a test filename stem (excluding .py) to _MAX_TEST_STEM_LEN."""
+    full = f"{base_stem}{suffix}"
+    if len(full) <= _MAX_TEST_STEM_LEN:
+        return full
+    reserve = len(suffix) + len(digest) + 1  # "_" + digest + suffix
+    keep = max(5, _MAX_TEST_STEM_LEN - reserve)
+    prefix = base_stem[:keep].rstrip("_")
+    if not prefix:
+        prefix = "test"
+    return f"{prefix}_{digest}{suffix}"
 
 
 class GenerationService:
@@ -47,11 +71,13 @@ class GenerationService:
         context_assembler: Optional[ContextAssembler] = None,
         run_id: Optional[str] = None,
         repo_root: Optional[Path] = None,
+        source_roots: Sequence[Path] = (),
     ) -> None:
         self._llm_service = llm_service
         self._context_assembler = context_assembler or ContextAssembler(llm_service=llm_service)
         self._run_id = run_id
         self._repo_root = repo_root
+        self._source_roots = tuple(source_roots)
 
     def generate(
         self,
@@ -65,6 +91,7 @@ class GenerationService:
         Unrepairable candidates are marked QUARANTINED with reason EXHAUSTED_GENERATION_REPAIRS.
         """
         candidates: List[TestCandidate] = []
+        used_paths: Set[str] = set()
         effective_run_id = self._run_id or plan.plan_id
 
         for target_symbol in plan.target_symbols:
@@ -73,6 +100,7 @@ class GenerationService:
                 run_id=effective_run_id,
                 diff_hunks=diff_hunks,
                 test_conventions=test_conventions,
+                used_paths=used_paths,
             )
             candidates.append(candidate)
 
@@ -84,12 +112,13 @@ class GenerationService:
         run_id: str,
         diff_hunks: Sequence[DiffHunk] = (),
         test_conventions: Optional[TestConventions] = None,
+        used_paths: Optional[Set[str]] = None,
     ) -> TestCandidate:
         """
         Synthesizes and repairs a test candidate for an individual symbol.
         """
         candidate_id = f"tc-{uuid.uuid4().hex[:8]}"
-        test_file_path = self._derive_test_file_path(target_symbol)
+        test_file_path = self._derive_test_file_path(target_symbol, used_paths=used_paths)
 
         # 1. Assemble context
         try:
@@ -214,9 +243,69 @@ class GenerationService:
             f"compliant unit test candidate."
         )
 
-    def _derive_test_file_path(self, target_symbol: SymbolContract) -> Path:
-        """Derives standard pytest file path for target symbol."""
-        stem = target_symbol.file_path.stem
-        if not stem.startswith("test_"):
-            stem = f"test_{stem}"
-        return Path("tests") / f"{stem}.py"
+    def _derive_test_file_path(
+        self,
+        target_symbol: SymbolContract,
+        used_paths: Optional[Set[str]] = None,
+    ) -> Path:
+        """
+        Derives a deterministic, unique, ASCII-safe flat pytest path under tests/
+        (OD-GE-02 Option A: tests/test_<pkg>_<mod>__<symbol>.py).
+        """
+        raw_posix = target_symbol.file_path.as_posix().replace("\\", "/")
+        stripped_posix = _DRIVE_PREFIX_RE.sub("", raw_posix).lstrip("/")
+        raw_parts = [p for p in stripped_posix.split("/") if p and p not in (".", "..")]
+
+        # Strip configured source_roots (longest prefix match first); fallback to leading "src"
+        mod_parts = list(raw_parts)
+        matched_root = False
+        sorted_roots = sorted(
+            (
+                [p for p in r.as_posix().replace("\\", "/").strip("/").split("/") if p and p != "."]
+                for r in self._source_roots
+            ),
+            key=len,
+            reverse=True,
+        )
+        for root_parts in sorted_roots:
+            if root_parts and len(mod_parts) > len(root_parts) and mod_parts[: len(root_parts)] == root_parts:
+                mod_parts = mod_parts[len(root_parts) :]
+                matched_root = True
+                break
+        if not matched_root and len(mod_parts) > 1 and mod_parts[0] == "src":
+            mod_parts = mod_parts[1:]
+
+        if mod_parts and mod_parts[-1].endswith(".py"):
+            mod_parts[-1] = mod_parts[-1][:-3]
+        if mod_parts and mod_parts[-1] == "__init__":
+            mod_parts = mod_parts[:-1]
+        if not mod_parts:
+            mod_parts = ["init"]
+
+        mod_dotted = ".".join(mod_parts)
+        mod_slug = _sanitize_path_segment("_".join(mod_parts), fallback="module")
+
+        qname = target_symbol.qualified_name
+        prefix = f"{mod_dotted}."
+        sym_raw = qname[len(prefix) :] if qname.startswith(prefix) else qname
+        sym_slug = _sanitize_path_segment(sym_raw.replace(".", "_"), fallback="symbol")
+
+        base_stem = f"test_{mod_slug}__{sym_slug}"
+        start_line = target_symbol.line_range[0]
+        digest = hashlib.sha256(
+            f"{qname}\x00{raw_posix}\x00{start_line}".encode("utf-8")
+        ).hexdigest()[:8]
+
+        candidate_stem = _cap_test_stem(base_stem, "", digest)
+        if used_paths is not None:
+            if candidate_stem in used_paths:
+                candidate_stem = _cap_test_stem(base_stem, f"_L{start_line}", digest)
+            if candidate_stem in used_paths:
+                candidate_stem = _cap_test_stem(base_stem, f"_L{start_line}_{digest}", digest)
+            counter = 2
+            while candidate_stem in used_paths:
+                candidate_stem = _cap_test_stem(base_stem, f"_L{start_line}_{digest}_{counter}", digest)
+                counter += 1
+            used_paths.add(candidate_stem)
+
+        return Path("tests") / f"{candidate_stem}.py"

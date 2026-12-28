@@ -68,7 +68,7 @@ def test_generation_service_successful_synthesis() -> None:
     assert cand.retry_count == 0
     assert cand.quarantine_reason is None
     assert cand.run_id == "plan-test-1234"
-    assert cand.test_file_path == Path("tests/test_calc.py")
+    assert cand.test_file_path == Path("tests/test_pkg_calc__multiply.py")
     assert "assert multiply(2, 3) == 6" in cand.candidate_code
     assert "import pytest" in cand.imports
 
