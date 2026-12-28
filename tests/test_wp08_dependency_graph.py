@@ -166,7 +166,7 @@ def test_a12a_context_assembler_renders_dependencies_and_prunes_tier1(tmp_path: 
         diff_hunks=(small_hunk,),
         existing_test_samples=(large_sample,),
     )
-    assert pruned_ctx.dependencies == ()
+    assert pruned_ctx.dependencies == target.dependencies
     assert pruned_ctx.existing_test_samples == ()
     assert pruned_ctx.token_count <= 4000
 

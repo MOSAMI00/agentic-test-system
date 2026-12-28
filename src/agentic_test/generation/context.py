@@ -184,6 +184,7 @@ class ContextAssembler:
         source_code_override: Optional[str] = None,
         test_conventions: Optional[TestConventions] = None,
         test_file_path: Optional[Path] = None,
+        source_roots: Sequence[Path] = (),
     ) -> GenerationContext:
         """
         Assembles, sanitizes, and validates context for the given target symbol.
@@ -203,7 +204,9 @@ class ContextAssembler:
         if module_source is not None:
             raw_imports, raw_class_ctx = self._extract_ast_context(module_source, target_symbol)
 
-        raw_import_hint = self._build_canonical_import_hint(target_symbol, repo_root)
+        raw_import_hint = self._build_canonical_import_hint(
+            target_symbol, repo_root, source_roots=source_roots
+        )
 
         # 2. Extract and format diff content relevant to target symbol
         diff_text = self._format_diff_content(target_symbol, diff_hunks, repo_root=repo_root)
@@ -238,12 +241,12 @@ class ContextAssembler:
     @staticmethod
     def _is_fixture_visible(fixture: FixtureSummary, candidate_test_path: Optional[Path]) -> bool:
         """True when fixture's conftest.py directory is at root or an ancestor of candidate_test_path."""
-        src_parent = fixture.source_file.parent.as_posix().strip("/")
+        src_parent = posixpath.normpath(fixture.source_file.parent.as_posix().replace("\\", "/")).strip("/")
         if src_parent in ("", "."):
             return True
         if candidate_test_path is None:
             return True
-        cand_parent = candidate_test_path.parent.as_posix().strip("/")
+        cand_parent = posixpath.normpath(candidate_test_path.parent.as_posix().replace("\\", "/")).strip("/")
         if cand_parent in ("", "."):
             return False
         return cand_parent == src_parent or cand_parent.startswith(f"{src_parent}/")
@@ -404,6 +407,7 @@ class ContextAssembler:
         cls,
         target_symbol: SymbolContract,
         repo_root: Optional[Path],
+        source_roots: Sequence[Path] = (),
     ) -> Optional[str]:
         """Builds a single deterministic Canonical Import hint for project-root imports."""
         rel_norm = cls._normalize_rel_posix(target_symbol.file_path, repo_root)
@@ -411,7 +415,21 @@ class ContextAssembler:
             return None
 
         parts = rel_norm.split("/")
-        if len(parts) > 1 and parts[0] == "src":
+        matched_root = False
+        sorted_roots = sorted(
+            (
+                [p for p in r.as_posix().replace("\\", "/").strip("/").split("/") if p and p != "."]
+                for r in source_roots
+            ),
+            key=len,
+            reverse=True,
+        )
+        for root_parts in sorted_roots:
+            if root_parts and len(parts) > len(root_parts) and parts[: len(root_parts)] == root_parts:
+                parts = parts[len(root_parts) :]
+                matched_root = True
+                break
+        if not matched_root and len(parts) > 1 and parts[0] == "src":
             parts = parts[1:]
         if parts and parts[-1].endswith(".py"):
             parts[-1] = parts[-1][:-3]
@@ -564,10 +582,52 @@ class ContextAssembler:
         if pkg is not None:
             return pkg
 
-        # Tier 1 Pruning: Drop test samples, dependencies, and test conventions
-        dependencies = ()
+        # Tier 1a: Drop existing test samples
         test_samples = ()
+        pkg = _package(
+            source_code,
+            dependencies,
+            test_samples,
+            fixture_signatures,
+            mocking_style,
+            module_imports,
+            enclosing_class_context,
+            canonical_import_hint,
+        )
+        if pkg is not None:
+            return pkg
+
+        # Tier 1b: Drop fixture signatures
         fixture_signatures = ()
+        pkg = _package(
+            source_code,
+            dependencies,
+            test_samples,
+            fixture_signatures,
+            mocking_style,
+            module_imports,
+            enclosing_class_context,
+            canonical_import_hint,
+        )
+        if pkg is not None:
+            return pkg
+
+        # Tier 1c: Drop dependencies
+        dependencies = ()
+        pkg = _package(
+            source_code,
+            dependencies,
+            test_samples,
+            fixture_signatures,
+            mocking_style,
+            module_imports,
+            enclosing_class_context,
+            canonical_import_hint,
+        )
+        if pkg is not None:
+            return pkg
+
+        # Tier 1d: Drop mocking style guidance
         mocking_style = None
         pkg = _package(
             source_code,

@@ -200,8 +200,9 @@ def test_a15b_directory_scoping_cap_masking_gate2_and_tier1_pruning() -> None:
         test_conventions=conv,
         test_file_path=Path("tests/sub/test_mod.py"),
     )
-    assert pruned.fixture_signatures == ()
-    assert pruned.mocking_style is None
+    assert pruned.existing_test_samples == ()
+    assert len(pruned.fixture_signatures) == MAX_PROMPT_FIXTURES
+    assert pruned.mocking_style == "pytest-mock"
     assert pruned.token_count <= 4000
 
 

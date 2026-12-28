@@ -8,16 +8,18 @@ import hashlib
 import re
 import uuid
 from pathlib import Path
-from typing import FrozenSet, List, Optional, Sequence, Set
+from typing import FrozenSet, List, Optional, Sequence, Set, Tuple
 
 from agentic_test.core.models import (
     DiffHunk,
     ExecutionPlan,
+    ProjectLayout,
     SymbolContract,
     TestCandidate,
     TestConventions,
     ValidationStatus,
 )
+from agentic_test.core.paths import is_safe_repo_file, read_python_source
 from agentic_test.core.protocols.llm import LLMService
 from agentic_test.generation.context import (
     ContextAssembler,
@@ -52,6 +54,8 @@ def _strip_outer_code_fence(code: str) -> str:
     match = _OUTER_FENCE_RE.match(code)
     return match.group(1) if match else code
 _MAX_TEST_STEM_LEN: int = 120
+_MAX_TEST_SAMPLE_FILES: int = 3
+_MAX_TEST_SAMPLE_CHARS: int = 1200
 _NON_ASCII_IDENT_RE = re.compile(r"[^A-Za-z0-9_]")
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 
@@ -100,6 +104,9 @@ class GenerationService:
         plan: ExecutionPlan,
         diff_hunks: Sequence[DiffHunk] = (),
         test_conventions: Optional[TestConventions] = None,
+        project_layout: Optional[ProjectLayout] = None,
+        existing_test_samples: Optional[Sequence[str]] = None,
+        existing_test_files: Optional[Sequence[Path]] = None,
     ) -> List[TestCandidate]:
         """
         Generates TestCandidate instances strictly for plan.target_symbols.
@@ -110,6 +117,19 @@ class GenerationService:
         used_paths: Set[str] = set()
         effective_run_id = self._run_id or plan.plan_id
 
+        resolved_samples: Sequence[str]
+        if existing_test_samples is not None:
+            resolved_samples = tuple(existing_test_samples)
+        elif existing_test_files is not None:
+            resolved_samples = self._extract_existing_test_samples(existing_test_files)
+        else:
+            resolved_samples = ()
+
+        effective_source_roots = (
+            project_layout.source_roots if project_layout is not None else self._source_roots
+        )
+        test_root = self._resolve_test_root(project_layout)
+
         for target_symbol in plan.target_symbols:
             candidate = self._generate_candidate_for_symbol(
                 target_symbol=target_symbol,
@@ -117,10 +137,47 @@ class GenerationService:
                 diff_hunks=diff_hunks,
                 test_conventions=test_conventions,
                 used_paths=used_paths,
+                source_roots=effective_source_roots,
+                test_root=test_root,
+                existing_test_samples=resolved_samples,
             )
             candidates.append(candidate)
 
         return candidates
+
+    @staticmethod
+    def _resolve_test_root(project_layout: Optional[ProjectLayout]) -> Path:
+        """Returns a safe relative output test root from project_layout.test_paths or 'tests'."""
+        if project_layout is None or not project_layout.test_paths:
+            return Path("tests")
+        candidate = project_layout.test_paths[0]
+        raw = candidate.as_posix().replace("\\", "/")
+        if candidate.is_absolute() or _DRIVE_PREFIX_RE.match(raw) or raw.startswith("/"):
+            return Path("tests")
+        parts = [p for p in raw.split("/") if p and p != "."]
+        if not parts or ".." in parts:
+            return Path("tests")
+        return Path(*parts)
+
+    def _extract_existing_test_samples(self, existing_test_files: Sequence[Path]) -> Tuple[str, ...]:
+        """Reads bounded, sorted, secret-masked test samples confined to repo_root (GE-08/GE-12)."""
+        if self._repo_root is None:
+            return ()
+        samples: List[str] = []
+        for rel_path in sorted(set(existing_test_files), key=lambda p: p.as_posix()):
+            if len(samples) >= _MAX_TEST_SAMPLE_FILES:
+                break
+            full_path = rel_path if rel_path.is_absolute() else (self._repo_root / rel_path)
+            if not is_safe_repo_file(self._repo_root, full_path):
+                continue
+            try:
+                content = read_python_source(full_path)
+            except (OSError, UnicodeDecodeError, LookupError, SyntaxError):
+                continue
+            masked = mask_secrets(content)[:_MAX_TEST_SAMPLE_CHARS]
+            if masked.strip():
+                samples.append(masked)
+        return tuple(samples)
 
     def _generate_candidate_for_symbol(
         self,
@@ -129,12 +186,21 @@ class GenerationService:
         diff_hunks: Sequence[DiffHunk] = (),
         test_conventions: Optional[TestConventions] = None,
         used_paths: Optional[Set[str]] = None,
+        source_roots: Optional[Sequence[Path]] = None,
+        test_root: Path = Path("tests"),
+        existing_test_samples: Sequence[str] = (),
     ) -> TestCandidate:
         """
         Synthesizes and repairs a test candidate for an individual symbol.
         """
         candidate_id = f"tc-{uuid.uuid4().hex[:8]}"
-        test_file_path = self._derive_test_file_path(target_symbol, used_paths=used_paths)
+        effective_roots = self._source_roots if source_roots is None else source_roots
+        test_file_path = self._derive_test_file_path(
+            target_symbol,
+            used_paths=used_paths,
+            source_roots=effective_roots,
+            test_root=test_root,
+        )
 
         # 1. Assemble context
         try:
@@ -142,8 +208,10 @@ class GenerationService:
                 target_symbol=target_symbol,
                 repo_root=self._repo_root,
                 diff_hunks=diff_hunks,
+                existing_test_samples=existing_test_samples,
                 test_conventions=test_conventions,
                 test_file_path=test_file_path,
+                source_roots=effective_roots,
             )
         except ContextBudgetExceededError as err:
             return TestCandidate(
@@ -380,10 +448,12 @@ class GenerationService:
         self,
         target_symbol: SymbolContract,
         used_paths: Optional[Set[str]] = None,
+        source_roots: Optional[Sequence[Path]] = None,
+        test_root: Path = Path("tests"),
     ) -> Path:
         """
-        Derives a deterministic, unique, ASCII-safe flat pytest path under tests/
-        (OD-GE-02 Option A: tests/test_<pkg>_<mod>__<symbol>.py).
+        Derives a deterministic, unique, ASCII-safe flat pytest path under test_root
+        (OD-GE-02 Option A: <test_root>/test_<pkg>_<mod>__<symbol>.py).
         """
         raw_posix = target_symbol.file_path.as_posix().replace("\\", "/")
         stripped_posix = _DRIVE_PREFIX_RE.sub("", raw_posix).lstrip("/")
@@ -392,10 +462,11 @@ class GenerationService:
         # Strip configured source_roots (longest prefix match first); fallback to leading "src"
         mod_parts = list(raw_parts)
         matched_root = False
+        roots_to_use = self._source_roots if source_roots is None else source_roots
         sorted_roots = sorted(
             (
                 [p for p in r.as_posix().replace("\\", "/").strip("/").split("/") if p and p != "."]
-                for r in self._source_roots
+                for r in roots_to_use
             ),
             key=len,
             reverse=True,
@@ -441,4 +512,4 @@ class GenerationService:
                 counter += 1
             used_paths.add(candidate_stem)
 
-        return Path("tests") / f"{candidate_stem}.py"
+        return test_root / f"{candidate_stem}.py"
