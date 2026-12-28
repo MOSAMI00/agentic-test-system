@@ -32,7 +32,7 @@ _MAX_CLASS_CONTEXT_CHARS: int = 600
 
 SYSTEM_INSTRUCTION: str = (
     "You are an expert Python test engineer generating robust, isolated pytest unit tests. "
-    "Adhere strictly to standard pytest conventions. Use unittest.mock or in-memory fixtures. "
+    "Adhere strictly to standard pytest conventions and follow the repository mocking style guidance provided in the prompt (or in-memory fixtures). "
     "Each item in 'imports' must be a valid, complete Python import statement starting with 'import ' or 'from '. "
     "Never generate direct filesystem write operations, shell commands, or network calls. "
     "Output must conform strictly to the required structured schema."
@@ -181,7 +181,7 @@ class ContextAssembler:
         test_file_path: Optional[Path],
     ) -> Tuple[Tuple[str, ...], Optional[str]]:
         if test_conventions is None:
-            return (), None
+            return (), "unittest.mock"
         visible: List[str] = []
         for fix in test_conventions.available_fixtures:
             if not cls._is_fixture_visible(fix, test_file_path):
