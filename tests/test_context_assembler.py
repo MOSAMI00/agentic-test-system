@@ -9,6 +9,7 @@ import pytest
 from agentic_test.core.models import DiffHunk, ChangeType, SymbolContract, SymbolType
 from agentic_test.generation.context import (
     ContextAssembler,
+    SYSTEM_INSTRUCTION,
     mask_secrets,
 )
 from agentic_test.generation.exceptions import ContextBudgetExceededError
@@ -85,7 +86,8 @@ def test_context_assembler_tier_1_pruning() -> None:
     source_code = "def add(a: int, b: int) -> int:\n    '''Docstring.'''\n    return a + b\n"
 
     # Set budget low enough to force dropping test samples/dependencies
-    assembler = ContextAssembler(max_token_budget=60)
+    sys_tokens = ContextAssembler().estimate_tokens(SYSTEM_INSTRUCTION)
+    assembler = ContextAssembler(max_token_budget=60 + sys_tokens)
 
     context = assembler.assemble(
         target_symbol=symbol,
@@ -95,7 +97,7 @@ def test_context_assembler_tier_1_pruning() -> None:
 
     assert context.existing_test_samples == ()
     assert context.dependencies == ()
-    assert context.token_count <= 60
+    assert context.token_count <= 60 + sys_tokens
 
 
 def test_context_assembler_tier_2_pruning() -> None:
@@ -104,7 +106,8 @@ def test_context_assembler_tier_2_pruning() -> None:
     source_code = f"def add(a: int, b: int) -> int:\n    {long_doc}\n    return a + b\n"
     symbol = _make_symbol(docstring=long_doc)
 
-    assembler = ContextAssembler(max_token_budget=70)
+    sys_tokens = ContextAssembler().estimate_tokens(SYSTEM_INSTRUCTION)
+    assembler = ContextAssembler(max_token_budget=70 + sys_tokens)
 
     context = assembler.assemble(
         target_symbol=symbol,
@@ -112,7 +115,7 @@ def test_context_assembler_tier_2_pruning() -> None:
     )
 
     assert "[Docstring pruned]" in context.source_code
-    assert context.token_count <= 70
+    assert context.token_count <= 70 + sys_tokens
 
 
 def test_context_assembler_tier_3_exceeded_error() -> None:

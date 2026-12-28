@@ -38,22 +38,89 @@ SYSTEM_INSTRUCTION: str = (
     "Output must conform strictly to the required structured schema."
 )
 
-# Secret pattern regexes for sanitization
-SECRET_PATTERNS: List[re.Pattern[str]] = [
-    re.compile(r"sk-[a-zA-Z0-9_\-]{20,}"),  # OpenAI/API key pattern
-    re.compile(r"ghp_[a-zA-Z0-9]{36,}"),  # GitHub personal access token
-    re.compile(r"(?i)bearer\s+[a-zA-Z0-9_\-\.]{20,}"),  # Bearer token
-    re.compile(r"(?i)(api[_-]?key|secret|password|access[_-]?token|auth[_-]?token)\s*[:=]\s*['\"][^'\"]{8,}['\"]"),
+# Secret redaction rules (linear-time, non-backtracking, LHS-preserving)
+_PEM_BEGIN_PREFIX = "-----BEGIN "
+_PEM_BEGIN_SUFFIX = "PRIVATE KEY-----"
+_PEM_END_PREFIX = "-----END "
+_PEM_END_SUFFIX = "PRIVATE KEY-----"
+
+
+def _mask_pem_blocks(text: str) -> str:
+    """Single-pass O(n) PEM private key block redactor; masks unterminated BEGIN to EOF."""
+    if _PEM_BEGIN_PREFIX not in text:
+        return text
+    out: List[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        b_start = text.find(_PEM_BEGIN_PREFIX, pos)
+        if b_start == -1:
+            out.append(text[pos:])
+            break
+        b_end = text.find(_PEM_BEGIN_SUFFIX, b_start + len(_PEM_BEGIN_PREFIX))
+        if b_end == -1:
+            out.append(text[pos:])
+            break
+        # Validate header contains only uppercase ASCII, digits, or spaces
+        header_mid = text[b_start + len(_PEM_BEGIN_PREFIX) : b_end]
+        if not all(ch.isdigit() or ch == " " or ("A" <= ch <= "Z") for ch in header_mid):
+            out.append(text[pos : b_start + len(_PEM_BEGIN_PREFIX)])
+            pos = b_start + len(_PEM_BEGIN_PREFIX)
+            continue
+        out.append(text[pos:b_start])
+        out.append("[REDACTED_SECRET]")
+        after_header = b_end + len(_PEM_BEGIN_SUFFIX)
+        e_start = text.find(_PEM_END_PREFIX, after_header)
+        if e_start == -1:
+            # Unterminated PEM block: mask from BEGIN to end of input and stop.
+            pos = n
+            break
+        e_end = text.find(_PEM_END_SUFFIX, e_start + len(_PEM_END_PREFIX))
+        if e_end == -1:
+            pos = n
+            break
+        end_mid = text[e_start + len(_PEM_END_PREFIX) : e_end]
+        if not all(ch.isdigit() or ch == " " or ("A" <= ch <= "Z") for ch in end_mid):
+            pos = n
+            break
+        pos = e_end + len(_PEM_END_SUFFIX)
+    return "".join(out)
+
+
+_SECRET_RULES: List[Tuple[re.Pattern[str], str]] = [
+    (
+        re.compile(r"\b([a-zA-Z][a-zA-Z0-9+.\-]{0,15}://[^:/\s@]{1,256}:)([^@/\s]{1,256})(@)"),
+        r"\1[REDACTED_SECRET]\3",
+    ),  # Credentialed URL (password/token only; bounded, excludes /, @, whitespace)
+    (re.compile(r"\b(?:AKIA|ASIA|AROA|AIDA)[0-9A-Z]{16}\b"), "[REDACTED_SECRET]"),  # AWS key ID
+    (re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b"), "[REDACTED_SECRET]"),  # Google API key
+    (re.compile(r"\bgithub_pat_[0-9A-Za-z_]{20,}\b"), "[REDACTED_SECRET]"),  # Modern GitHub PAT
+    (re.compile(r"\bgh[pousr]_[0-9A-Za-z]{36,}\b"), "[REDACTED_SECRET]"),  # Classic GitHub token
+    (re.compile(r"\bsk-ant-[0-9A-Za-z_\-]{10,}\b"), "[REDACTED_SECRET]"),  # Anthropic API key
+    (re.compile(r"\bsk-or-v1-[0-9A-Za-z_\-]{10,}\b"), "[REDACTED_SECRET]"),  # OpenRouter API key
+    (re.compile(r"\bsk-[0-9A-Za-z_\-]{20,}\b"), "[REDACTED_SECRET]"),  # OpenAI / sk- key
+    (re.compile(r"\bxox[baprs]-[0-9A-Za-z\-]{10,}\b"), "[REDACTED_SECRET]"),  # Slack token
+    (re.compile(r"(?i)\bbearer\s+[0-9A-Za-z_\-\.]{20,}"), "[REDACTED_SECRET]"),  # Bearer token
+    (
+        re.compile(
+            r"""(?i)((?:['"]?(?:api[_-]?key|secret|password|access[_-]?token|auth[_-]?token)['"]?)\s*[:=]\s*['"])([^'"\n]{8,})(['"])"""
+        ),
+        r"\1[REDACTED_SECRET]\3",
+    ),  # Assignment / dict-key secret (preserves LHS)
 ]
+
+# Backward-compatible pattern list view
+SECRET_PATTERNS: List[re.Pattern[str]] = [pattern for pattern, _ in _SECRET_RULES]
 
 
 def mask_secrets(text: str) -> str:
     """
-    Sanitizes string by replacing detected secret patterns with [REDACTED_SECRET].
+    Sanitizes string by replacing detected secret values with [REDACTED_SECRET]
+    while preserving assignment targets and non-secret URL components.
     """
-    sanitized = text
-    for pattern in SECRET_PATTERNS:
-        sanitized = pattern.sub("[REDACTED_SECRET]", sanitized)
+    sanitized = _mask_pem_blocks(text)
+    for pattern, replacement in _SECRET_RULES:
+        sanitized = pattern.sub(replacement, sanitized)
     return sanitized
 
 
@@ -87,6 +154,12 @@ class ContextAssembler:
         llm_service: Optional[LLMService] = None,
         max_token_budget: int = DEFAULT_MAX_TOKEN_BUDGET,
     ) -> None:
+        if isinstance(max_token_budget, bool) or not isinstance(max_token_budget, int):
+            raise TypeError(
+                f"max_token_budget must be a positive int (not bool), got {type(max_token_budget).__name__}."
+            )
+        if max_token_budget <= 0:
+            raise ValueError(f"max_token_budget must be > 0, got {max_token_budget}.")
         self._llm_service = llm_service
         self._max_token_budget = max_token_budget
 
@@ -435,6 +508,8 @@ class ContextAssembler:
         - Tier 3: Core invariant (target symbol source + diff content).
         Raises ContextBudgetExceededError if minimal core exceeds budget.
         """
+        system_tokens = self.estimate_tokens(SYSTEM_INSTRUCTION)
+
         def _package(
             src: str,
             deps: Tuple[str, ...],
@@ -457,7 +532,7 @@ class ContextAssembler:
                 cls_ctx,
                 imp_hint,
             )
-            tokens = self.estimate_tokens(candidate_prompt)
+            tokens = system_tokens + self.estimate_tokens(candidate_prompt)
             if tokens <= self._max_token_budget:
                 return GenerationContext(
                     target_symbol=target_symbol,
@@ -579,18 +654,49 @@ class ContextAssembler:
             enclosing_class_context,
             canonical_import_hint,
         )
-        total_tokens = self.estimate_tokens(minimal_prompt)
+        total_tokens = system_tokens + self.estimate_tokens(minimal_prompt)
         raise ContextBudgetExceededError(
             f"Context budget exceeded: minimal core requires {total_tokens} tokens, "
             f"exceeding ceiling of {self._max_token_budget}."
         )
 
     def _strip_docstrings(self, code: str) -> str:
-        """Removes triple-quoted docstrings from source code."""
-        # Simple regex stripping for triple single and double quotes
-        stripped = re.sub(r'"""[\s\S]*?"""', '"""[Docstring pruned]"""', code)
-        stripped = re.sub(r"'''[\s\S]*?'''", "'''[Docstring pruned]'''", stripped)
-        return stripped
+        """Removes real AST docstring nodes (module/class/function); preserves code literals."""
+        try:
+            tree = ast.parse(code)
+        except SyntaxError:
+            return code
+
+        # Compute line start character offsets (1-indexed lines -> 0-indexed offset)
+        lines = code.splitlines(keepends=True)
+        line_offsets: List[int] = [0]
+        for line in lines:
+            line_offsets.append(line_offsets[-1] + len(line))
+
+        spans: List[Tuple[int, int]] = []
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                if not node.body:
+                    continue
+                first = node.body[0]
+                if (
+                    isinstance(first, ast.Expr)
+                    and isinstance(first.value, ast.Constant)
+                    and isinstance(first.value.value, str)
+                    and first.end_lineno is not None
+                    and first.end_col_offset is not None
+                ):
+                    start_off = line_offsets[first.lineno - 1] + first.col_offset
+                    end_off = line_offsets[first.end_lineno - 1] + first.end_col_offset
+                    spans.append((start_off, end_off))
+
+        if not spans:
+            return code
+
+        result = code
+        for start_off, end_off in sorted(spans, key=lambda s: s[0], reverse=True):
+            result = result[:start_off] + '"""[Docstring pruned]"""' + result[end_off:]
+        return result
 
     def _build_prompt_text(
         self,

@@ -21,8 +21,10 @@ from agentic_test.core.models import (
 from agentic_test.core.protocols.llm import LLMService
 from agentic_test.generation.context import (
     ContextAssembler,
+    DEFAULT_MAX_TOKEN_BUDGET,
     GenerationContext,
     SYSTEM_INSTRUCTION,
+    mask_secrets,
 )
 from agentic_test.generation.exceptions import (
     ContextBudgetExceededError,
@@ -35,6 +37,8 @@ from agentic_test.generation.schemas import CandidateSynthesisSchema
 
 
 R_MAX_REPAIRS: int = 2
+REPAIR_PROMPT_TOKEN_CEILING: int = DEFAULT_MAX_TOKEN_BUDGET
+_TRUNCATION_MARKER: str = "[TRUNCATED]"
 _MAX_TEST_STEM_LEN: int = 120
 _NON_ASCII_IDENT_RE = re.compile(r"[^A-Za-z0-9_]")
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
@@ -138,7 +142,7 @@ class GenerationService:
                 candidate_code="",
                 imports=(),
                 validation_status=ValidationStatus.QUARANTINED,
-                quarantine_reason=f"CONTEXT_BUDGET_EXCEEDED: {err}",
+                quarantine_reason=mask_secrets(f"CONTEXT_BUDGET_EXCEEDED: {err}"),
                 retry_count=0,
             )
 
@@ -232,16 +236,55 @@ class GenerationService:
         error_message: str,
         attempt_number: int,
     ) -> str:
-        """Constructs bounded repair prompt detailing previous failure."""
-        return (
-            f"{initial_prompt}\n\n"
-            f"=== PREVIOUS SYNTHESIS ATTEMPT (Attempt {attempt_number}) ===\n"
-            f"{previous_code}\n\n"
-            f"=== REPAIR INSTRUCTION ===\n"
-            f"The previous attempt failed with the following error:\n{error_message}\n"
-            f"Please correct the error, fix syntax or schema issues, and return a clean, "
-            f"compliant unit test candidate."
-        )
+        """Constructs secret-masked repair prompt capped at min(REPAIR_PROMPT_TOKEN_CEILING, max_token_budget)."""
+        # Mask secrets FIRST before any truncation so no fragment can leak at the cut point.
+        safe_code = mask_secrets(previous_code)
+        safe_error = mask_secrets(error_message)
+
+        def _render(code_text: str, err_text: str) -> str:
+            return (
+                f"{initial_prompt}\n\n"
+                f"=== PREVIOUS SYNTHESIS ATTEMPT (Attempt {attempt_number}) ===\n"
+                f"{code_text}\n\n"
+                f"=== REPAIR INSTRUCTION ===\n"
+                f"The previous attempt failed with the following error:\n{err_text}\n"
+                f"Please correct the error, fix syntax or schema issues, and return a clean, "
+                f"compliant unit test candidate."
+            )
+
+        ceiling = min(REPAIR_PROMPT_TOKEN_CEILING, self._context_assembler.max_token_budget)
+        sys_tokens = self._context_assembler.estimate_tokens(SYSTEM_INSTRUCTION)
+
+        def _fits(prompt_text: str) -> bool:
+            return (sys_tokens + self._context_assembler.estimate_tokens(prompt_text)) <= ceiling
+
+        candidate = _render(safe_code, safe_error)
+        if _fits(candidate):
+            return candidate
+
+        def _shrink_to_fit(fixed_other: str, target_text: str, is_error: bool) -> str:
+            low, high = 0, len(target_text)
+            best = _TRUNCATION_MARKER
+            while low <= high:
+                mid = (low + high) // 2
+                piece = target_text[:mid] + _TRUNCATION_MARKER if mid < len(target_text) else target_text
+                rendered = _render(fixed_other, piece) if is_error else _render(piece, fixed_other)
+                if _fits(rendered):
+                    best = piece
+                    low = mid + 1
+                else:
+                    high = mid - 1
+            return best
+
+        # Truncate error_message first, keeping previous_code intact if possible
+        shrunk_error = _shrink_to_fit(safe_code, safe_error, is_error=True)
+        candidate = _render(safe_code, shrunk_error)
+        if _fits(candidate):
+            return candidate
+
+        # If still over ceiling, truncate previous_code as well
+        shrunk_code = _shrink_to_fit(shrunk_error, safe_code, is_error=False)
+        return _render(shrunk_code, shrunk_error)
 
     def _derive_test_file_path(
         self,
