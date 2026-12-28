@@ -137,7 +137,7 @@ def test_generation_service_repair_budget_exhausted_quarantine() -> None:
     assert len(candidates) == 1
     cand = candidates[0]
     assert cand.validation_status == ValidationStatus.QUARANTINED
-    assert cand.quarantine_reason == "EXHAUSTED_GENERATION_REPAIRS"
+    assert cand.quarantine_reason is not None and cand.quarantine_reason.startswith("EXHAUSTED_GENERATION_REPAIRS")
     assert cand.retry_count == 2
     assert mock_llm.call_count == 3
 

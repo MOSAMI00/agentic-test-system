@@ -551,7 +551,7 @@ def test_ge04_syntax_error_still_exhausts_repairs() -> None:
 
     assert mock_llm.call_count == 3
     assert cands[0].validation_status == ValidationStatus.QUARANTINED
-    assert cands[0].quarantine_reason == "EXHAUSTED_GENERATION_REPAIRS"
+    assert cands[0].quarantine_reason is not None and cands[0].quarantine_reason.startswith("EXHAUSTED_GENERATION_REPAIRS")
 
 
 @pytest.mark.parametrize(

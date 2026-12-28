@@ -701,7 +701,7 @@ def test_ge13_syntax_error_never_pruned_and_hard_defects_never_pruned() -> None:
         cands = GenerationService(llm_service=mock_llm).generate(_make_ge13_plan())
         assert mock_llm.call_count == 3
         assert cands[0].validation_status == ValidationStatus.QUARANTINED
-        assert cands[0].quarantine_reason == "EXHAUSTED_GENERATION_REPAIRS"
+        assert cands[0].quarantine_reason is not None and cands[0].quarantine_reason.startswith("EXHAUSTED_GENERATION_REPAIRS")
         assert "GENERATION-NOTE" not in cands[0].candidate_code
 
 
@@ -1124,7 +1124,7 @@ def test_ge14_failed_verification_quarantines_and_never_calls_pruner() -> None:
         )
     assert mock_prune.call_count == 0
     assert out_bad.validation_status == ValidationStatus.QUARANTINED
-    assert out_bad.quarantine_reason == "EXHAUSTED_GENERATION_REPAIRS"
+    assert out_bad.quarantine_reason is not None and out_bad.quarantine_reason.startswith("EXHAUSTED_GENERATION_REPAIRS")
     assert out_bad.retry_count == 1
 
     # Advisory-flagged multi-test repair output must ALSO NOT invoke pruning helper!

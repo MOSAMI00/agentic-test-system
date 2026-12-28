@@ -10,6 +10,8 @@ import uuid
 from pathlib import Path
 from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
 
+from pydantic import ValidationError
+
 from agentic_test.core.models import (
     DiffHunk,
     ExecutionPlan,
@@ -42,6 +44,7 @@ from agentic_test.generation.schemas import CandidateSynthesisSchema
 R_MAX_REPAIRS: int = 2
 R_MAX_EXTERNAL_REPAIRS: int = 2
 REPAIR_PROMPT_TOKEN_CEILING: int = DEFAULT_MAX_TOKEN_BUDGET
+QUARANTINE_DETAIL_MAX_CHARS: int = 300
 _TRUNCATION_MARKER: str = "[TRUNCATED]"
 
 # OD-GE-05 (GE-14): External-feedback repair constants (Layer-3 isolated).
@@ -78,6 +81,43 @@ def _sanitize_untrusted_text(raw: str, max_chars: int) -> str:
     if len(cleaned) > max_chars:
         return cleaned[:max_chars] + _TRUNCATION_MARKER
     return cleaned
+
+
+def _format_exhausted_quarantine_reason(detail: object) -> str:
+    """
+    Formats EXHAUSTED_GENERATION_REPAIRS with a sanitized root-cause detail (GE-11 / OD-GE-06).
+    For Pydantic ValidationError (or exceptions wrapping one via __cause__), extracts only field
+    locations and error messages (never input values). Pipeline order: mask secrets FIRST,
+    strip control characters, collapse newlines/whitespace runs, truncate to QUARANTINE_DETAIL_MAX_CHARS.
+    """
+    prefix = "EXHAUSTED_GENERATION_REPAIRS"
+    pydantic_err: Optional[ValidationError] = None
+    if isinstance(detail, ValidationError):
+        pydantic_err = detail
+    elif isinstance(detail, BaseException) and isinstance(detail.__cause__, ValidationError):
+        pydantic_err = detail.__cause__
+
+    if pydantic_err is not None:
+        parts = []
+        for entry in pydantic_err.errors():
+            loc = ".".join(str(seg) for seg in entry.get("loc", ()))
+            msg = str(entry.get("msg", ""))
+            parts.append(f"{loc}: {msg}" if loc else msg)
+        raw = "; ".join(parts)
+    elif isinstance(detail, BaseException):
+        msg = str(detail).strip()
+        raw = f"{type(detail).__name__}: {msg}" if msg else type(detail).__name__
+    else:
+        raw = str(detail)
+
+    masked = mask_secrets(raw)
+    # Replace line breaks and tabs with spaces, then strip all remaining control chars.
+    normalized = masked.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    no_controls = "".join(ch for ch in normalized if ord(ch) >= 32 and ord(ch) != 127)
+    collapsed = " ".join(no_controls.split())
+    if not collapsed:
+        return prefix
+    return f"{prefix}: {collapsed[:QUARANTINE_DETAIL_MAX_CHARS]}"
 _MAX_TEST_STEM_LEN: int = 120
 _MAX_TEST_SAMPLE_FILES: int = 3
 _MAX_TEST_SAMPLE_CHARS: int = 1200
@@ -132,7 +172,7 @@ class GenerationService:
         project_layout: Optional[ProjectLayout] = None,
         existing_test_samples: Optional[Sequence[str]] = None,
         existing_test_files: Optional[Sequence[Path]] = None,
-    ) -> List[TestCandidate]:
+    ) -> Tuple[TestCandidate, ...]:
         """
         Generates TestCandidate instances strictly for plan.target_symbols.
         Pre-validation repairs are capped at R_max = 2.
@@ -168,7 +208,7 @@ class GenerationService:
             )
             candidates.append(candidate)
 
-        return candidates
+        return tuple(candidates)
 
     @staticmethod
     def _resolve_test_root(project_layout: Optional[ProjectLayout]) -> Path:
@@ -335,7 +375,7 @@ class GenerationService:
                         candidate_code=last_code,
                         imports=last_imports,
                         validation_status=ValidationStatus.QUARANTINED,
-                        quarantine_reason="EXHAUSTED_GENERATION_REPAIRS",
+                        quarantine_reason=_format_exhausted_quarantine_reason(err),
                         retry_count=repair_count - 1,
                     )
 
@@ -465,7 +505,7 @@ class GenerationService:
                 retry_count=next_retry_count,
             )
 
-        except (SchemaValidationError, SyntaxError):
+        except (SchemaValidationError, SyntaxError) as err:
             return TestCandidate(
                 candidate_id=candidate.candidate_id,
                 run_id=candidate.run_id,
@@ -474,7 +514,7 @@ class GenerationService:
                 candidate_code=new_code,
                 imports=new_imports,
                 validation_status=ValidationStatus.QUARANTINED,
-                quarantine_reason="EXHAUSTED_GENERATION_REPAIRS",
+                quarantine_reason=_format_exhausted_quarantine_reason(err),
                 retry_count=next_retry_count,
             )
 

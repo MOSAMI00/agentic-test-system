@@ -36,6 +36,7 @@ class CandidateSynthesisSchema(BaseModel):
         description="Synthesized pytest test function(s) implementing unit test cases."
     )
     rationale: str = Field(
+        default="",
         description="Concise engineering justification for the test scenario and assertions."
     )
     mock_targets: Tuple[str, ...] = Field(
