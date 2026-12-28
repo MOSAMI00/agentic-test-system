@@ -26,6 +26,7 @@ from agentic_test.generation.exceptions import (
     ContextBudgetExceededError,
     GenerationError,
     LLMCommunicationError,
+    LLMRunAbortError,
     SchemaValidationError,
 )
 from agentic_test.generation.schemas import CandidateSynthesisSchema
@@ -146,7 +147,25 @@ class GenerationService:
                     retry_count=repair_count,
                 )
 
-            except (SchemaValidationError, SyntaxError, LLMCommunicationError) as err:
+            except LLMRunAbortError:
+                # OD-GE-01 = Option A: run-wide failure aborts generation immediately (0 repairs).
+                raise
+
+            except LLMCommunicationError as err:
+                # OD-GE-01 = Option A: per-symbol terminal failure quarantines only this symbol (0 repairs).
+                return TestCandidate(
+                    candidate_id=candidate_id,
+                    run_id=run_id,
+                    target_symbol_name=target_symbol.qualified_name,
+                    test_file_path=test_file_path,
+                    candidate_code=last_code,
+                    imports=last_imports,
+                    validation_status=ValidationStatus.QUARANTINED,
+                    quarantine_reason=type(err).__name__,
+                    retry_count=repair_count,
+                )
+
+            except (SchemaValidationError, SyntaxError) as err:
                 repair_count += 1
                 last_error_message = f"{type(err).__name__}: {err}"
 

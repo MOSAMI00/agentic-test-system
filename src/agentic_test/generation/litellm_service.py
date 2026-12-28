@@ -13,15 +13,35 @@ import litellm
 from litellm.exceptions import (
     APIConnectionError,
     AuthenticationError,
+    BadRequestError,
+    ContentPolicyViolationError,
+    ContextWindowExceededError,
     InternalServerError,
+    NotFoundError,
     PermissionDeniedError,
     RateLimitError,
     Timeout,
+    UnsupportedParamsError,
 )
 from pydantic import BaseModel, SecretStr
 
 from agentic_test.core.protocols.llm import LLMService
-from agentic_test.generation.exceptions import LLMCommunicationError, SchemaValidationError
+from agentic_test.generation.exceptions import (
+    LLMCommunicationError,
+    LLMNonRetryableRequestError,
+    LLMRefusalError,
+    LLMRunAbortError,
+    LLMTransportError,
+    SchemaValidationError,
+)
+
+_NON_RETRYABLE_CLIENT_ERRORS = (
+    BadRequestError,
+    NotFoundError,
+    ContextWindowExceededError,
+    UnsupportedParamsError,
+    ContentPolicyViolationError,
+)
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -55,7 +75,7 @@ class RunBudgetTracker:
         Raises LLMCommunicationError if budget would be exceeded.
         """
         if self._total_requests >= self._max_requests:
-            raise LLMCommunicationError(
+            raise LLMRunAbortError(
                 f"Run-scoped LLM request budget exceeded: cap is {self._max_requests}, "
                 f"attempted {self._total_requests + 1}."
             )
@@ -148,7 +168,7 @@ class LiteLLMService(LLMService):
         env_var = self._get_provider_env_var(self._model)
         key_from_env = os.environ.get(env_var)
         if not key_from_env:
-            raise LLMCommunicationError(
+            raise LLMRunAbortError(
                 f"Missing credentials: No API key provided for model '{self._model}'. "
                 f"Pass api_key as SecretStr or configure environment variable {env_var}."
             )
@@ -192,7 +212,7 @@ class LiteLLMService(LLMService):
         """
         # 1. Privacy Pre-flight Gate
         if not self._allow_external_transmission and not self._is_local_model(self._model):
-            raise LLMCommunicationError(
+            raise LLMRunAbortError(
                 f"External LLM transmission disallowed (allow_external_transmission=False) for model '{self._model}'."
             )
 
@@ -238,23 +258,32 @@ class LiteLLMService(LLMService):
                 break
             except (AuthenticationError, PermissionDeniedError) as err:
                 status = getattr(err, "status_code", 401)
-                raise LLMCommunicationError(
+                raise LLMRunAbortError(
                     f"Provider authentication/permission failure for model '{self._model}' (HTTP {status})."
+                ) from None
+            except _NON_RETRYABLE_CLIENT_ERRORS as err:
+                status = getattr(err, "status_code", 400)
+                raise LLMNonRetryableRequestError(
+                    f"Non-retryable client error for model '{self._model}' ({type(err).__name__}, HTTP {status})."
                 ) from None
             except (RateLimitError, Timeout, InternalServerError, APIConnectionError) as err:
                 if attempts >= max_attempts:
-                    raise LLMCommunicationError(
+                    raise LLMTransportError(
                         f"LLM transport error after {attempts} attempts for model '{self._model}': {type(err).__name__}"
                     ) from None
                 continue
             except Exception as err:
-                err_msg = str(err).lower()
-                if "missing credentials" in err_msg or "unauthorized" in err_msg or "authentication" in err_msg:
-                    raise LLMCommunicationError(
-                        f"Provider authentication error for model '{self._model}'."
+                status_code = getattr(err, "status_code", None)
+                if isinstance(status_code, int) and status_code in (401, 403):
+                    raise LLMRunAbortError(
+                        f"Provider authentication/permission failure for model '{self._model}' (HTTP {status_code})."
+                    ) from None
+                if isinstance(status_code, int) and 400 <= status_code < 500 and status_code != 429:
+                    raise LLMNonRetryableRequestError(
+                        f"Non-retryable client error for model '{self._model}' ({type(err).__name__}, HTTP {status_code})."
                     ) from None
                 if attempts >= max_attempts:
-                    raise LLMCommunicationError(
+                    raise LLMTransportError(
                         f"LLM communication error after {attempts} attempts for model '{self._model}': {type(err).__name__}"
                     ) from None
                 continue
@@ -269,7 +298,7 @@ class LiteLLMService(LLMService):
 
         # Refusal is a non-repairable terminal abort
         if refusal:
-            raise LLMCommunicationError(
+            raise LLMRefusalError(
                 f"Model refused generation request: {refusal}"
             )
 
