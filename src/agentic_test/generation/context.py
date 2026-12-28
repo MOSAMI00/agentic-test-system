@@ -3,12 +3,13 @@ Context assembly and prompt preparation for cognitive test generation.
 Iteration 1.4 Component Architecture.
 """
 
+import posixpath
 import re
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 from pydantic import BaseModel, ConfigDict, Field
 
-from agentic_test.core.models import DiffHunk, FixtureSummary, SymbolContract, TestConventions
+from agentic_test.core.models import ChangeType, DiffHunk, FixtureSummary, SymbolContract, TestConventions
 from agentic_test.core.paths import is_safe_repo_file, read_python_source
 from agentic_test.core.protocols.llm import LLMService
 from agentic_test.generation.exceptions import ContextBudgetExceededError
@@ -106,7 +107,7 @@ class ContextAssembler:
             raw_source = self._extract_symbol_source(target_symbol, repo_root)
 
         # 2. Extract and format diff content relevant to target symbol
-        diff_text = self._format_diff_content(target_symbol, diff_hunks)
+        diff_text = self._format_diff_content(target_symbol, diff_hunks, repo_root=repo_root)
 
         # 3. Apply secret masking to all ingested text
         source_code = mask_secrets(raw_source)
@@ -211,13 +212,53 @@ class ContextAssembler:
         doc = f'    """{target_symbol.docstring}"""\n' if target_symbol.docstring else ""
         return f"{target_symbol.signature}:\n{doc}    ..."
 
+    @staticmethod
+    def _normalize_rel_posix(path: Path, repo_root: Optional[Path] = None) -> Optional[str]:
+        """
+        Normalizes a path to canonical repository-relative POSIX form for exact
+        diff-hunk matching (POSIX separators, no './' prefix, no '..').
+        Returns None for paths that cannot be safely resolved relative to repo_root.
+        """
+        candidate = path
+        if candidate.is_absolute():
+            if repo_root is None:
+                return None
+            try:
+                candidate = candidate.relative_to(repo_root)
+            except ValueError:
+                try:
+                    candidate = candidate.resolve().relative_to(repo_root.resolve())
+                except (ValueError, OSError):
+                    return None
+        raw = candidate.as_posix().replace("\\", "/")
+        norm = posixpath.normpath(raw)
+        if norm in ("", ".", "..") or norm.startswith("../") or norm.startswith("/"):
+            return None
+        return norm
+
     def _format_diff_content(
-        self, target_symbol: SymbolContract, diff_hunks: Sequence[DiffHunk]
+        self,
+        target_symbol: SymbolContract,
+        diff_hunks: Sequence[DiffHunk],
+        repo_root: Optional[Path] = None,
     ) -> str:
-        """Filters diff hunks matching target file path and joins content."""
+        """Filters diff hunks matching target normalized repo-relative path (never basename alone)."""
+        target_norm = self._normalize_rel_posix(target_symbol.file_path, repo_root)
+        if target_norm is None:
+            return "No diff hunks recorded."
+
         relevant_hunks: List[str] = []
         for hunk in diff_hunks:
-            if hunk.file_path == target_symbol.file_path or hunk.file_path.name == target_symbol.file_path.name:
+            hunk_norm = self._normalize_rel_posix(hunk.file_path, repo_root)
+            is_match = hunk_norm == target_norm
+            if (
+                not is_match
+                and hunk.change_type == ChangeType.RENAMED
+                and hunk.old_file_path is not None
+            ):
+                old_norm = self._normalize_rel_posix(hunk.old_file_path, repo_root)
+                is_match = old_norm == target_norm
+            if is_match:
                 relevant_hunks.append(hunk.content)
         return "\n".join(relevant_hunks) if relevant_hunks else "No diff hunks recorded."
 
