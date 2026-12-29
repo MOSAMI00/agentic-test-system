@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Set
 from agentic_test.core.protocols.sandbox import (
     ExecutionRawResult,
     SandboxConfig,
+    SandboxExecutionError,
     SandboxInitializationError,
     SandboxManager,
 )
@@ -118,6 +119,7 @@ class DockerSandboxManager(SandboxManager):
             "pids_limit": config.pids_limit,
             "volumes": volumes,
             "tmpfs": {"/tmp": "rw,noexec,nosuid,size=64m"},
+            "read_only": True,
         }
 
         if config.environment_vars:
@@ -170,7 +172,9 @@ class DockerSandboxManager(SandboxManager):
         try:
             container = client.containers.get(container_id)
         except Exception as err:
-            raise RuntimeError(f"Container '{container_id}' not found or unreachable: {err}") from err
+            raise SandboxExecutionError(
+                f"Container '{container_id}' not found or unreachable: {err}"
+            ) from err
 
         start_time = time.perf_counter()
         timeout_sec = self._container_timeouts.get(container_id, 30.0)
@@ -271,8 +275,8 @@ class DockerSandboxManager(SandboxManager):
 
         :param container_id: Identifier of container to terminate.
         """
-        client = self._get_client()
         try:
+            client = self._get_client()
             container = client.containers.get(container_id)
             try:
                 container.kill()
@@ -284,6 +288,6 @@ class DockerSandboxManager(SandboxManager):
                 pass
         except Exception:
             pass
-
-        self._active_containers.discard(container_id)
-        self._container_timeouts.pop(container_id, None)
+        finally:
+            self._active_containers.discard(container_id)
+            self._container_timeouts.pop(container_id, None)

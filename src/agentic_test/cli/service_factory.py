@@ -118,9 +118,14 @@ def default_create_workflow_engine(
                 repo_root=repo_path,
             )
         if execution_service is None:
+            if repo_path is None:
+                raise ConfigurationError(
+                    "Offline mode requires repo_path when constructing ExecutionService "
+                    "(refusing to fall back to cwd for INV-02 source hashing)."
+                )
             execution_service = ExecutionService(
                 sandbox_manager=mock_sandbox,
-                source_root=repo_path or Path("."),
+                source_root=repo_path,
             )
         if diagnosis_service is None:
             diagnosis_service = DiagnosisService(
@@ -219,13 +224,15 @@ def default_create_workflow_engine(
                     "Ensure Docker is running or run with --offline for local deterministic execution."
                 ) from err
 
+        # Live mode: require repo_path whenever constructing ValidationPipeline or ExecutionService
+        if (validation_pipeline is None or execution_service is None) and repo_path is None:
+            raise ConfigurationError(
+                "Live mode requires repo_path when constructing ValidationPipeline or ExecutionService "
+                "(needed for INV-02 source-tree verification, conftest.py mirroring, and overlap checks)."
+            )
+
         # Live mode: Always construct ValidationPipeline with containerized Gate 3 collection screening
         if validation_pipeline is None:
-            if repo_path is None:
-                raise ConfigurationError(
-                    "Live mode requires repo_path when constructing ValidationPipeline "
-                    "(needed for INV-02 source-tree verification, conftest.py mirroring, and overlap checks)."
-                )
             validation_pipeline = ValidationPipeline(
                 sandbox_manager=docker_mgr,
                 source_root=repo_path,
@@ -236,9 +243,10 @@ def default_create_workflow_engine(
                 raise ConfigurationError(
                     "Live Docker sandbox unavailable: DockerSandboxManager was not initialized."
                 )
+            assert repo_path is not None
             execution_service = ExecutionService(
                 sandbox_manager=docker_mgr,
-                source_root=repo_path or Path("."),
+                source_root=repo_path,
             )
 
         if diagnosis_service is None:

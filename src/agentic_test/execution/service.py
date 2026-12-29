@@ -6,6 +6,8 @@ Iteration 1.5 Slice D.
 
 from datetime import datetime, timezone
 import hashlib
+import math
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -14,7 +16,7 @@ import uuid
 
 from pydantic import BaseModel, ConfigDict
 
-from agentic_test.core.paths import hash_relative_files, is_excluded_path
+from agentic_test.core.paths import hash_tree_safe
 from agentic_test.core.models import (
     BaselineCoverageMap,
     ExecutionEvidence,
@@ -69,37 +71,43 @@ class SourceIntegrityError(ExecutionError):
 ProductionSourceIntegrityViolation = SourceIntegrityError
 
 
+def _require_positive_finite(name: str, value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be a positive finite non-bool number, got {value!r}")
+    return float(value)
+
+
+def _require_positive_int(name: str, value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive non-bool int, got {value!r}")
+    return value
+
+
+def _path_overlaps_source(candidate_root: Path, source_root: Path) -> bool:
+    """Returns True when candidate_root overlaps source_root outside .agentic_test."""
+    try:
+        rel = candidate_root.relative_to(source_root)
+        return not (len(rel.parts) >= 1 and rel.parts[0] == ".agentic_test")
+    except ValueError:
+        try:
+            source_root.relative_to(candidate_root)
+            return True
+        except ValueError:
+            return False
+
+
 def compute_tree_hash(root: Path) -> str:
     """
-    Computes a deterministic cryptographic SHA-256 hash of all files under root.
-    Excludes caches, virtualenvs, and .git directories (INV-02).
+    Computes a deterministic cryptographic SHA-256 hash of all files under root
+    using the symlink-safe, fail-closed ``hash_tree_safe`` helper (INV-02, EX-15).
 
-    :param root: Root directory path to hash.
+    :param root: Root directory (or regular file) path to hash.
     :return: 64-character lowercase hex digest string.
+    :raises OSError: If root is missing, unreadable, or contains non-regular entries.
     """
-    hasher = hashlib.sha256()
-    if not root.exists():
-        return hasher.hexdigest()
-
     if root.is_file():
-        try:
-            hasher.update(root.read_bytes())
-        except OSError:
-            pass
-        return hasher.hexdigest()
-
-    # Collect non-excluded files in deterministic sorted order (disk-based INV-02 scope)
-    rel_files: List[Path] = []
-    for p in root.rglob("*"):
-        if p.is_file():
-            try:
-                rel = p.relative_to(root)
-            except ValueError:
-                continue
-            if not is_excluded_path(rel, repo_root=root):
-                rel_files.append(rel)
-
-    return hash_relative_files(root, rel_files)
+        return hashlib.sha256(root.read_bytes()).hexdigest()
+    return hash_tree_safe(root)
 
 
 class ExecutionService:
@@ -204,17 +212,34 @@ class ExecutionService:
         if not resolved_source.is_dir():
             raise ValueError(f"'source_root' must be a directory, but got file: {resolved_source}")
 
+        validated_timeout = _require_positive_finite("timeout_sec", timeout_sec)
+        validated_cpu = _require_positive_finite("cpu_quota", cpu_quota)
+        validated_pids = _require_positive_int("pids_limit", pids_limit)
+
+        resolved_staging = staging_root.resolve() if staging_root else None
+        if resolved_staging is not None and _path_overlaps_source(resolved_staging, resolved_source):
+            raise ValueError(
+                f"staging_root '{resolved_staging}' overlaps source_root '{resolved_source}' "
+                "outside '.agentic_test'."
+            )
+        resolved_scratch = scratch_root.resolve() if scratch_root else None
+        if resolved_scratch is not None and _path_overlaps_source(resolved_scratch, resolved_source):
+            raise ValueError(
+                f"scratch_root '{resolved_scratch}' overlaps source_root '{resolved_source}' "
+                "outside '.agentic_test'."
+            )
+
         self._sandbox_manager = sandbox_manager
         self._source_root: Path = resolved_source
         self._runner = runner or PytestRunner()
         self._coverage_extractor = coverage_extractor or CoverageExtractor()
-        self._staging_root = staging_root.resolve() if staging_root else None
-        self._scratch_root = scratch_root.resolve() if scratch_root else None
-        self._timeout_sec = timeout_sec
+        self._staging_root = resolved_staging
+        self._scratch_root = resolved_scratch
+        self._timeout_sec = validated_timeout
         self._image_tag = image_tag
         self._memory_limit = memory_limit
-        self._cpu_quota = cpu_quota
-        self._pids_limit = pids_limit
+        self._cpu_quota = validated_cpu
+        self._pids_limit = validated_pids
         self._project_layout: Optional[ProjectLayout] = project_layout
         self._cov_source = (
             default_container_cov_source(self._resolve_layout(), fallback=cov_source)
@@ -291,6 +316,8 @@ class ExecutionService:
             layout,
             existing_pythonpath=env_vars.get("PYTHONPATH"),
         )
+        env_vars["HOME"] = "/tmp"
+        env_vars["COVERAGE_FILE"] = "/workspace/output/.coverage"
         return env_vars
 
     def execute_candidate(
@@ -655,6 +682,8 @@ class ExecutionService:
         scratch_dir: Optional[Path] = None
         created_staging_dir: Optional[Path] = None
         integrity_verified = False
+        in_flight_error: Optional[BaseException] = None
+        cleanup_error: Optional[BaseException] = None
 
         try:
             # Create run-scoped staging area
@@ -664,14 +693,19 @@ class ExecutionService:
             else:
                 created_staging_dir = Path(tempfile.mkdtemp(prefix="agentic_staging_"))
 
+            layout = self._resolve_layout()
             staging_area = CandidateStagingArea(
                 staging_root=created_staging_dir,
                 auto_cleanup=False,
+                source_root=self._source_root,
+                test_paths=layout.test_paths,
             )
 
-            # Stage validated candidates to staging_root/tests/
+            # Stage validated candidates to staging_root/tests/ and mirror ancestor conftest.py
             if passed_candidates:
                 staging_area.stage_candidates(passed_candidates)
+                for cand in passed_candidates:
+                    staging_area.mirror_ancestor_conftest(cand.test_file_path)
 
             # Create run-scoped scratch output directory
             if self._scratch_root is not None:
@@ -679,6 +713,7 @@ class ExecutionService:
                 scratch_dir.mkdir(parents=True, exist_ok=True)
             else:
                 scratch_dir = Path(tempfile.mkdtemp(prefix="agentic_scratch_"))
+            os.chmod(scratch_dir, 0o1777)
 
             # 5. Build volume isolation mounts (Stage 3 Section 4.4.4.5)
             read_only_mounts: Dict[Path, str] = {
@@ -857,28 +892,46 @@ class ExecutionService:
 
             return evidence
 
-        except SourceIntegrityError:
+        except SourceIntegrityError as err:
+            in_flight_error = err
             raise
         except Exception as err:
+            in_flight_error = err
             if not integrity_verified:
                 self._verify_source_integrity(pre_source_hash, chained_cause=err)
+            raise
+        except BaseException as err:
+            in_flight_error = err
             raise
         finally:
             if release_baseline and baseline_evidence is not None:
                 self.release_evidence_settings(baseline_evidence.evidence_id)
 
-            # 13. Fail-closed ephemeral mount teardown
+            # 13. Fail-closed ephemeral mount teardown.
+            # ExecutionEvidence has no diagnostics/status field, so on a clean return
+            # a strict staging cleanup failure raises ExecutionError after evidence and
+            # _last_summary/_last_coverage/_last_evidence are stored (counts unaltered).
+            # When an exception is already in flight, cleanup failure is attached via
+            # add_note() so the original exception is never masked.
             if not self._keep_artifacts:
                 if staging_area is not None:
                     try:
-                        staging_area.cleanup()
-                    except Exception:
-                        pass
+                        staging_area.cleanup(strict=True)
+                    except Exception as c_err:
+                        cleanup_error = c_err
                 elif created_staging_dir is not None and created_staging_dir.exists():
                     shutil.rmtree(created_staging_dir, ignore_errors=True)
 
                 if scratch_dir is not None and scratch_dir.exists():
                     shutil.rmtree(scratch_dir, ignore_errors=True)
+
+            if cleanup_error is not None:
+                if in_flight_error is not None:
+                    in_flight_error.add_note(f"Staging cleanup failed: {cleanup_error}")
+                else:
+                    raise ExecutionError(
+                        f"Staging cleanup failed: {cleanup_error}"
+                    ) from cleanup_error
 
     def _verify_source_integrity(
         self,
