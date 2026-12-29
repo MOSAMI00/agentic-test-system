@@ -3,9 +3,10 @@ Formal protocol defining isolated ephemeral container sandboxes.
 Stage 3 Section 4.4.2.2 Listing 4.2.
 """
 
+import math
 from pathlib import Path
-from typing import Dict, List, Optional, Protocol, runtime_checkable
-from pydantic import BaseModel, Field
+from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class SandboxError(Exception):
@@ -28,6 +29,8 @@ class SandboxConfig(BaseModel):
     Sandbox confinement and mounting configuration.
     Stage 3 Section 4.4.2.2 Listing 4.2.
     """
+    model_config = ConfigDict(frozen=True)
+
     image_tag: str = "agentic-runner:0.1.0"
     timeout_sec: float = 30.0
     memory_limit: str = "512m"
@@ -38,12 +41,40 @@ class SandboxConfig(BaseModel):
     read_write_mounts: Dict[Path, str] = Field(default_factory=dict)
     environment_vars: Dict[str, str] = Field(default_factory=dict)
 
+    @field_validator("timeout_sec", "cpu_quota", mode="before")
+    @classmethod
+    def _validate_positive_finite_float(cls, value: Any) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"Expected a finite positive int or float (not bool or str), got {type(value).__name__}: {value!r}")
+        num = float(value)
+        if not math.isfinite(num) or num <= 0:
+            raise ValueError(f"Value must be finite and > 0, got {value!r}")
+        return num
+
+    @field_validator("pids_limit", mode="before")
+    @classmethod
+    def _validate_pids_limit(cls, value: Any) -> int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"pids_limit must be an int (not bool or str), got {type(value).__name__}: {value!r}")
+        if value < 1:
+            raise ValueError(f"pids_limit must be >= 1, got {value!r}")
+        return value
+
+    @field_validator("image_tag", "memory_limit", mode="before")
+    @classmethod
+    def _validate_non_empty_str(cls, value: Any) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"Expected a non-empty string, got {value!r}")
+        return value
+
 
 class ExecutionRawResult(BaseModel):
     """
     Low-level process execution outcomes and captured telemetry.
     Stage 3 Section 4.4.2.2 Listing 4.2.
     """
+    model_config = ConfigDict(frozen=True)
+
     exit_code: int
     stdout: str
     stderr: str

@@ -6,9 +6,10 @@ Implements WP-02: A-03b, A-19a (Option A), A-18b, and A-02c.
 
 import hashlib
 import io
+import os
 from pathlib import Path
 import tokenize
-from typing import Iterable, Optional, Set
+from typing import Callable, Iterable, Optional, Set
 
 # Directory names excluded regardless of depth inside a repository (A-02c).
 ANYWHERE_EXCLUDED_DIRS: Set[str] = {
@@ -188,6 +189,75 @@ def hash_relative_files(root: Path, rel_paths: Iterable[Path]) -> str:
                 hasher.update(f"{rel_path.as_posix()}:{file_hash}\n".encode("utf-8"))
             except OSError:
                 continue
+    return hasher.hexdigest()
+
+
+def hash_tree_safe(
+    root: Path,
+    *,
+    exclude_fn: Optional[Callable[[Path, Path], bool]] = None,
+) -> str:
+    """
+    Computes a deterministic, symlink-safe SHA-256 tree hash under ``root``.
+
+    - Leaves ``hash_relative_files`` untouched (additive primitive for VE-WP-02 / EX-15).
+    - Fails closed on missing roots (``FileNotFoundError``), non-directory roots
+      (``NotADirectoryError``), and unreadable directories or files (``OSError``).
+    - Traverses with ``os.walk(root, followlinks=False, onerror=...)`` so symlinks
+      beneath ``root`` are NEVER dereferenced.
+    - Every symlink (file symlink, directory symlink, dangling symlink, external symlink)
+      found in ``dirnames`` or ``filenames`` is hashed literally as
+      ``f"L:{rel.as_posix()}:{os.readlink(full_path)}\\n"``.
+    - Every regular file is hashed as ``f"F:{rel.as_posix()}:{sha256_hex}\\n"``.
+    - Records are sorted canonically before hashing.
+    - Default exclusion uses ``is_excluded_path(rel, repo_root=root)``.
+    - Note: if ``root`` itself is a symlink to a directory, ``os.walk`` follows it;
+      this helper intentionally documents rather than rejects that case.
+    """
+    if not os.path.lexists(root) or not root.exists():
+        raise FileNotFoundError(f"Tree-hash root does not exist: {root}")
+    if not root.is_dir():
+        raise NotADirectoryError(f"Tree-hash root is not a directory: {root}")
+
+    effective_exclude = exclude_fn if exclude_fn is not None else lambda rel, r: is_excluded_path(rel, repo_root=r)
+
+    def _raise_os_error(err: OSError) -> None:
+        raise err
+
+    records: list[tuple[str, str, str]] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=_raise_os_error):
+        dir_p = Path(dirpath)
+
+        # Inspect dirnames for directory symlinks and excluded directories.
+        kept_dirs: list[str] = []
+        for dname in sorted(dirnames):
+            full_d = dir_p / dname
+            rel_d = full_d.relative_to(root)
+            if effective_exclude(rel_d, root):
+                continue
+            if os.path.islink(full_d):
+                target = os.readlink(full_d)
+                records.append(("L", rel_d.as_posix(), target))
+            else:
+                kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in sorted(filenames):
+            full_f = dir_p / fname
+            rel_f = full_f.relative_to(root)
+            if effective_exclude(rel_f, root):
+                continue
+            if os.path.islink(full_f):
+                target = os.readlink(full_f)
+                records.append(("L", rel_f.as_posix(), target))
+            else:
+                file_hash = hashlib.sha256(full_f.read_bytes()).hexdigest()
+                records.append(("F", rel_f.as_posix(), file_hash))
+
+    records.sort(key=lambda item: (item[1], item[0], item[2]))
+    hasher = hashlib.sha256()
+    for kind, rel_posix, payload in records:
+        hasher.update(f"{kind}:{rel_posix}:{payload}\n".encode("utf-8"))
     return hasher.hexdigest()
 
 
