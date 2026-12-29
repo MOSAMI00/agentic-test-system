@@ -4,6 +4,7 @@ Stage 2 Section 4.3.2.4 (UC-04), Stage 3 Section 4.4.4.4.
 Enforces Safety Invariant INV-01 by executing candidate collection strictly within an ephemeral sandbox.
 """
 
+import math
 from pathlib import Path
 import re
 import shutil
@@ -12,16 +13,55 @@ from typing import Dict, List, Optional, Tuple
 import uuid
 
 from agentic_test.core.models import ProjectLayout, TestCandidate, ValidationStatus
+from agentic_test.core.paths import hash_tree_safe
 from agentic_test.core.protocols.sandbox import (
     ExecutionRawResult,
     SandboxConfig,
     SandboxManager,
 )
+from agentic_test.core.pytest_runner import PytestRunner
+from agentic_test.core.staging import CollectionStagingArea, StagingValidationError
 from agentic_test.core.topology import build_container_pythonpath, discover_project_layout
-from agentic_test.execution.runner import PytestRunner
-from agentic_test.execution.staging import CandidateStagingArea, StagingValidationError
 from agentic_test.validation.base import BaseValidator
 from agentic_test.validation.models import ValidationResult
+
+
+_NODE_ID_PATTERN = re.compile(r"^[^\s:]+\.py::\S+")
+_ZERO_COLLECTED_PATTERN = re.compile(r"\b(?:collected\s+0\s+items?|no\s+tests?\s+collected)\b", re.IGNORECASE)
+_CTRL_CHARS_PATTERN = re.compile(r"[\x00-\x1f\x7f]")
+_MAX_DIAGNOSTIC_LEN = 300
+
+
+def _require_positive_finite(name: str, value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be a positive finite non-bool number, got {value!r}")
+    return float(value)
+
+
+def _require_positive_int(name: str, value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive non-bool int, got {value!r}")
+    return value
+
+
+def _staging_overlaps_source(staging_root: Path, source_root: Path) -> bool:
+    """Returns True when staging_root overlaps source_root outside .agentic_test."""
+    try:
+        rel = staging_root.relative_to(source_root)
+        return not (len(rel.parts) >= 1 and rel.parts[0] == ".agentic_test")
+    except ValueError:
+        try:
+            source_root.relative_to(staging_root)
+            return True
+        except ValueError:
+            return False
+
+
+def _sanitize_diag_text(text: str, max_len: int = _MAX_DIAGNOSTIC_LEN) -> str:
+    cleaned = _CTRL_CHARS_PATTERN.sub(" ", text).strip()
+    if len(cleaned) > max_len:
+        return cleaned[: max_len - 3] + "..."
+    return cleaned
 
 
 class CollectionValidator(BaseValidator):
@@ -54,19 +94,34 @@ class CollectionValidator(BaseValidator):
         keep_artifacts: bool = False,
         project_layout: Optional[ProjectLayout] = None,
     ) -> None:
-        if timeout_sec <= 0:
-            raise ValueError(f"timeout_sec must be positive, got {timeout_sec}")
+        validated_timeout = _require_positive_finite("timeout_sec", timeout_sec)
+        validated_cpu = _require_positive_finite("cpu_quota", cpu_quota)
+        validated_pids = _require_positive_int("pids_limit", pids_limit)
+
+        resolved_source: Optional[Path] = None
+        if source_root is not None:
+            resolved_source = source_root.resolve()
+            if not resolved_source.exists() or not resolved_source.is_dir():
+                raise ValueError(f"source_root must exist and be a directory: {resolved_source}")
+
+        resolved_staging: Optional[Path] = staging_root.resolve() if staging_root is not None else None
+        if resolved_source is not None and resolved_staging is not None:
+            if _staging_overlaps_source(resolved_staging, resolved_source):
+                raise ValueError(
+                    f"staging_root '{resolved_staging}' overlaps source_root '{resolved_source}' "
+                    "outside '.agentic_test'."
+                )
 
         self._sandbox_manager = sandbox_manager
-        self._source_root = source_root.resolve() if source_root is not None else None
+        self._source_root = resolved_source
         self._runner = runner or PytestRunner()
-        self._staging_root = staging_root.resolve() if staging_root is not None else None
+        self._staging_root = resolved_staging
         # Enforce bounded collection timeout ceiling of at most 10 seconds (FR-13, Stage 3)
-        self._timeout_sec = min(float(timeout_sec), 10.0)
+        self._timeout_sec = min(validated_timeout, 10.0)
         self._image_tag = image_tag
         self._memory_limit = memory_limit
-        self._cpu_quota = cpu_quota
-        self._pids_limit = pids_limit
+        self._cpu_quota = validated_cpu
+        self._pids_limit = validated_pids
         self._environment_vars = dict(environment_vars or {})
         self._keep_artifacts = keep_artifacts
         self._project_layout: Optional[ProjectLayout] = project_layout
@@ -105,18 +160,19 @@ class CollectionValidator(BaseValidator):
             layout,
             existing_pythonpath=env_vars.get("PYTHONPATH"),
         )
+        env_vars["HOME"] = "/tmp"
         return env_vars
 
     def validate(
         self,
         candidate: TestCandidate,
-        static_gates_passed: bool = True,
+        static_gates_passed: bool = False,
     ) -> ValidationResult:
         """
         Validates candidate importability and test collection in an isolated container.
 
         :param candidate: TestCandidate entity to validate.
-        :param static_gates_passed: Certifies that Gates 1 and 2 passed (default True).
+        :param static_gates_passed: Certifies that Gates 1 and 2 passed (default False; fail-closed).
         :return: ValidationResult with status PASSED or REJECTED_COLLECTION.
         """
         # Reject if static gates were not confirmed
@@ -133,6 +189,7 @@ class CollectionValidator(BaseValidator):
         if candidate.validation_status in (
             ValidationStatus.REJECTED_SYNTAX,
             ValidationStatus.REJECTED_SECURITY,
+            ValidationStatus.REJECTED_COLLECTION,
             ValidationStatus.QUARANTINED,
         ):
             return ValidationResult(
@@ -143,6 +200,21 @@ class CollectionValidator(BaseValidator):
                 error_message=f"Candidate was already rejected/quarantined with status: {candidate.validation_status.value}",
             )
 
+        # 0. Pre-run INV-02 source tree hash verification
+        pre_source_hash: Optional[str] = None
+        if self._source_root is not None:
+            try:
+                pre_source_hash = hash_tree_safe(self._source_root)
+            except OSError as hash_err:
+                return ValidationResult(
+                    candidate_id=candidate.candidate_id,
+                    status=ValidationStatus.REJECTED_COLLECTION,
+                    gate=self.gate_name,
+                    passed=False,
+                    error_message=f"INV-02 source tree verification failed before collection: {hash_err}",
+                    diagnostics=(str(hash_err),),
+                )
+
         # 1. Ephemeral run-scoped collection staging
         session_suffix = f"{candidate.candidate_id}_{uuid.uuid4().hex[:8]}"
         if self._staging_root is not None:
@@ -150,29 +222,35 @@ class CollectionValidator(BaseValidator):
         else:
             created_staging_dir = Path(tempfile.mkdtemp(prefix="agentic_coll_staging_"))
 
-        staging_area: Optional[CandidateStagingArea] = None
+        staging_area: Optional[CollectionStagingArea] = None
         container_id: Optional[str] = None
         raw_result: Optional[ExecutionRawResult] = None
         exec_error: Optional[BaseException] = None
+        post_source_hash_error: Optional[str] = None
+        cleanup_error: Optional[str] = None
 
         try:
-            staging_area = CandidateStagingArea(
+            layout = self._resolve_layout()
+            staging_area = CollectionStagingArea(
                 staging_root=created_staging_dir,
                 auto_cleanup=False,
+                source_root=self._source_root,
+                test_paths=layout.test_paths,
             )
-            staging_area.stage_candidate_for_collection(
+            staging_area.stage_candidate(
                 candidate=candidate,
                 static_gates_passed=True,
             )
+            staging_area.mirror_ancestor_conftest(candidate.test_file_path)
 
             # 2. Configure read-only volume mounts (INV-01, INV-02)
             read_only_mounts: Dict[Path, str] = {
                 staging_area.tests_dir: "/workspace/tests",
             }
-            if self._source_root is not None and self._source_root.exists():
+            if self._source_root is not None:
                 read_only_mounts[self._source_root] = "/workspace/src"
 
-            # 3. Environment variables (set PYTHONPATH to include source tree and workspace)
+            # 3. Environment variables (set PYTHONPATH and HOME=/tmp)
             env_vars = self._build_container_env()
 
             # 4. Construct deterministic collection command via PytestRunner
@@ -210,6 +288,20 @@ class CollectionValidator(BaseValidator):
         except Exception as err:
             exec_error = err
         finally:
+            # Post-run INV-02 source tree verification
+            if pre_source_hash is not None and self._source_root is not None:
+                try:
+                    post_source_hash = hash_tree_safe(self._source_root)
+                    if post_source_hash != pre_source_hash:
+                        post_source_hash_error = (
+                            f"INV-02 violation: source tree hash changed during collection "
+                            f"(before={pre_source_hash[:12]}, after={post_source_hash[:12]})."
+                        )
+                except OSError as hash_err:
+                    post_source_hash_error = (
+                        f"INV-02 source tree verification failed after collection: {hash_err}"
+                    )
+
             # 7. Guaranteed teardown of container and ephemeral staging mounts
             if container_id is not None:
                 try:
@@ -220,13 +312,27 @@ class CollectionValidator(BaseValidator):
             if not self._keep_artifacts:
                 if staging_area is not None:
                     try:
-                        staging_area.cleanup()
-                    except Exception:
-                        pass
+                        staging_area.cleanup(strict=True)
+                    except Exception as c_err:
+                        cleanup_error = f"Staging cleanup failed: {c_err}"
                 elif created_staging_dir.exists():
                     shutil.rmtree(created_staging_dir, ignore_errors=True)
 
-        # 8. Parse outcomes
+        def _with_cleanup_diag(diags: Tuple[str, ...]) -> Tuple[str, ...]:
+            if cleanup_error is not None:
+                return (*diags, cleanup_error)
+            return diags
+
+        # 8. Parse outcomes (INV-02 violation takes priority over raw exit code)
+        if post_source_hash_error is not None:
+            return ValidationResult(
+                candidate_id=candidate.candidate_id,
+                status=ValidationStatus.REJECTED_COLLECTION,
+                gate=self.gate_name,
+                passed=False,
+                error_message=post_source_hash_error,
+                diagnostics=_with_cleanup_diag((post_source_hash_error,)),
+            )
         if exec_error is not None:
             return ValidationResult(
                 candidate_id=candidate.candidate_id,
@@ -234,7 +340,7 @@ class CollectionValidator(BaseValidator):
                 gate=self.gate_name,
                 passed=False,
                 error_message=f"Sandbox execution error during collection: {exec_error}",
-                diagnostics=(str(exec_error),),
+                diagnostics=_with_cleanup_diag((str(exec_error),)),
             )
 
         if raw_result is None:
@@ -244,6 +350,7 @@ class CollectionValidator(BaseValidator):
                 gate=self.gate_name,
                 passed=False,
                 error_message="Sandbox returned no execution result.",
+                diagnostics=_with_cleanup_diag(()),
             )
 
         if raw_result.timed_out or raw_result.exit_code == 124:
@@ -253,7 +360,7 @@ class CollectionValidator(BaseValidator):
                 gate=self.gate_name,
                 passed=False,
                 error_message=f"Pytest collection timed out after {self._timeout_sec}s.",
-                diagnostics=(raw_result.stdout, raw_result.stderr),
+                diagnostics=_with_cleanup_diag((raw_result.stdout, raw_result.stderr)),
             )
 
         if raw_result.oom_killed or raw_result.exit_code == 137:
@@ -263,7 +370,7 @@ class CollectionValidator(BaseValidator):
                 gate=self.gate_name,
                 passed=False,
                 error_message="Pytest collection terminated due to container out-of-memory (OOM).",
-                diagnostics=(raw_result.stdout, raw_result.stderr),
+                diagnostics=_with_cleanup_diag((raw_result.stdout, raw_result.stderr)),
             )
 
         if raw_result.exit_code != 0:
@@ -276,7 +383,7 @@ class CollectionValidator(BaseValidator):
                 gate=self.gate_name,
                 passed=False,
                 error_message=err_msg,
-                diagnostics=diags,
+                diagnostics=_with_cleanup_diag(diags),
             )
 
         # Exit code is 0: verify at least one test item was collected
@@ -288,7 +395,17 @@ class CollectionValidator(BaseValidator):
                 gate=self.gate_name,
                 passed=False,
                 error_message="Pytest collection succeeded with exit code 0 but zero test items were collected.",
-                diagnostics=(raw_result.stdout, raw_result.stderr),
+                diagnostics=_with_cleanup_diag((raw_result.stdout, raw_result.stderr)),
+            )
+
+        if cleanup_error is not None:
+            return ValidationResult(
+                candidate_id=candidate.candidate_id,
+                status=ValidationStatus.REJECTED_COLLECTION,
+                gate=self.gate_name,
+                passed=False,
+                error_message=cleanup_error,
+                diagnostics=(cleanup_error,),
             )
 
         # Successfully collected >= 1 items!
@@ -307,17 +424,16 @@ class CollectionValidator(BaseValidator):
         Parses stdout from pytest -q --collect-only to extract collected test item identifiers.
         """
         items: List[str] = []
-        if not stdout:
+        if not stdout or _ZERO_COLLECTED_PATTERN.search(stdout):
             return items
 
         for line in stdout.splitlines():
             line_str = line.strip()
-            if not line_str:
+            if not line_str or line_str.startswith(("ERROR", "FAILED", "WARNING")):
                 continue
-            if "::" in line_str and not line_str.startswith(("ERROR", "FAILED", "WARNING")):
-                token = line_str.split()[0]
-                if "::" in token:
-                    items.append(token)
+            token = line_str.split()[0]
+            if _NODE_ID_PATTERN.match(token):
+                items.append(token)
 
         if not items:
             count_m = (
@@ -344,21 +460,26 @@ class CollectionValidator(BaseValidator):
         # 1. ModuleNotFoundError or ImportError
         mod_err = re.search(r"((?:ModuleNotFoundError|ImportError):[^\n]+)", combined)
         if mod_err:
-            return f"Pytest collection failed: {mod_err.group(1).strip()}", tuple(diags)
+            return _sanitize_diag_text(f"Pytest collection failed: {mod_err.group(1).strip()}"), tuple(diags)
 
         # 2. SyntaxError during collection
         syn_err = re.search(r"(SyntaxError:[^\n]+)", combined)
         if syn_err:
-            return f"Pytest collection failed: {syn_err.group(1).strip()}", tuple(diags)
+            return _sanitize_diag_text(f"Pytest collection failed: {syn_err.group(1).strip()}"), tuple(diags)
 
         # 3. Missing fixture
         fix_err = re.search(r"(fixture\s+'[^']+'\s+not\s+found[^\n]*)", combined, re.IGNORECASE)
         if fix_err:
-            return f"Pytest collection failed: {fix_err.group(1).strip()}", tuple(diags)
+            return _sanitize_diag_text(f"Pytest collection failed: {fix_err.group(1).strip()}"), tuple(diags)
 
-        # 4. Collection error header
+        # 4. Pytest E   <ErrorLine> root-cause exception line
+        e_line = re.search(r"(?m)^E\s+([^\n]+)", combined)
+        if e_line:
+            return _sanitize_diag_text(f"Pytest collection failed: {e_line.group(1).strip()}"), tuple(diags)
+
+        # 5. Collection error header
         err_header = re.search(r"ERROR\s+collecting\s+[^\n]+", combined)
         if err_header:
-            return f"Pytest collection failed: {err_header.group(0).strip()}", tuple(diags)
+            return _sanitize_diag_text(f"Pytest collection failed: {err_header.group(0).strip()}"), tuple(diags)
 
         return f"Pytest collection failed with exit code {exit_code}.", tuple(diags)

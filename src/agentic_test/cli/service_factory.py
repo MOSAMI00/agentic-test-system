@@ -221,6 +221,11 @@ def default_create_workflow_engine(
 
         # Live mode: Always construct ValidationPipeline with containerized Gate 3 collection screening
         if validation_pipeline is None:
+            if repo_path is None:
+                raise ConfigurationError(
+                    "Live mode requires repo_path when constructing ValidationPipeline "
+                    "(needed for INV-02 source-tree verification, conftest.py mirroring, and overlap checks)."
+                )
             validation_pipeline = ValidationPipeline(
                 sandbox_manager=docker_mgr,
                 source_root=repo_path,
