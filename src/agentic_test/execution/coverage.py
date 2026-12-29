@@ -249,6 +249,9 @@ class CoverageExtractor:
         if pre_cov is None or post_cov is None:
             return None
 
+        if isinstance(pre_cov, bool) or isinstance(post_cov, bool):
+            raise ValueError(f"Coverage percentages cannot be bool: pre={pre_cov!r}, post={post_cov!r}")
+
         if math.isnan(pre_cov) or math.isnan(post_cov):
             raise ValueError(f"Coverage percentages cannot be NaN: pre={pre_cov}, post={post_cov}")
 

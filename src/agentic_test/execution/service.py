@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+import threading
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 import uuid
 
@@ -137,27 +138,31 @@ class ExecutionService:
         on this service instance. Ensures comparability invariants can be verified even
         for pre-computed baselines.
         """
-        if len(self._evidence_settings) >= 50:
-            oldest_key = next(iter(self._evidence_settings))
-            del self._evidence_settings[oldest_key]
+        with self._evidence_settings_lock:
+            if len(self._evidence_settings) >= 50:
+                oldest_key = next(iter(self._evidence_settings))
+                del self._evidence_settings[oldest_key]
 
-        self._evidence_settings[evidence_id] = CoverageSettings(
-            source_root=str(Path(source_root).resolve()),
-            cov_source=cov_source,
-            cov_branch=cov_branch,
-        )
+            self._evidence_settings[evidence_id] = CoverageSettings(
+                source_root=str(Path(source_root).resolve()),
+                cov_source=cov_source,
+                cov_branch=cov_branch,
+            )
 
     def get_evidence_settings(self, evidence_id: str) -> Optional[CoverageSettings]:
         """Returns the registered CoverageSettings for a given evidence record ID on this service instance."""
-        return self._evidence_settings.get(evidence_id)
+        with self._evidence_settings_lock:
+            return self._evidence_settings.get(evidence_id)
 
     def release_evidence_settings(self, evidence_id: str) -> None:
         """Releases the registered CoverageSettings for a specific evidence record ID."""
-        self._evidence_settings.pop(evidence_id, None)
+        with self._evidence_settings_lock:
+            self._evidence_settings.pop(evidence_id, None)
 
     def clear_evidence_settings(self) -> None:
         """Clears registered evidence coverage settings owned by this service instance."""
-        self._evidence_settings.clear()
+        with self._evidence_settings_lock:
+            self._evidence_settings.clear()
 
     def __init__(
         self,
@@ -254,6 +259,7 @@ class ExecutionService:
         self._last_coverage: Optional[CoverageMetrics] = None
         self._last_evidence: Optional[ExecutionEvidence] = None
         self._evidence_settings: Dict[str, CoverageSettings] = {}
+        self._evidence_settings_lock = threading.Lock()
 
     @property
     def source_root(self) -> Path:
@@ -549,10 +555,7 @@ class ExecutionService:
             return baseline_map, evidence
         finally:
             if not integrity_verified:
-                try:
-                    self._verify_source_integrity(pre_source_hash)
-                except Exception:
-                    pass
+                self._verify_source_integrity(pre_source_hash)
             if scratch_dir is not None and not self._keep_artifacts:
                 shutil.rmtree(scratch_dir, ignore_errors=True)
 
@@ -867,7 +870,7 @@ class ExecutionService:
                 stdout=raw_result.stdout,
                 stderr=raw_result.stderr,
                 duration_sec=raw_result.duration_sec,
-                timed_out=summary.timed_out,
+                timed_out=raw_result.timed_out,
                 line_coverage=cand_line_cov,
                 branch_coverage=cand_branch_cov,
                 line_coverage_delta=line_cov_delta,

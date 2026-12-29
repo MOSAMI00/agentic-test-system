@@ -176,9 +176,9 @@ class PytestRunner:
         norm_stdout = stdout or ""
         norm_stderr = stderr or ""
 
-        # 1. Detect timeout and OOM states
-        timed_out = (exit_code == 124) or ("timed out" in norm_stderr.lower())
-        oom_killed = (exit_code == 137) or ("out of memory" in norm_stderr.lower())
+        # 1. Detect timeout and OOM states (authoritative exit codes only; no stderr substring guesses)
+        timed_out = exit_code == 124
+        oom_killed = exit_code == 137
 
         # 2. Extract counts and duration from pytest summary lines
         passed = 0
@@ -264,6 +264,14 @@ class PytestRunner:
         if not raw_str:
             raise ValueError(f"'{field_name}' cannot be empty")
 
+        # Disallow control characters (CR, LF, NUL, etc.)
+        if re.search(r"[\x00-\x1f\x7f]", raw_str):
+            raise ValueError(f"Control characters are not permitted in '{field_name}': {raw_str!r}")
+
+        # Disallow leading '-' option flags (CLI argument injection)
+        if raw_str.startswith("-"):
+            raise ValueError(f"Leading '-' is not permitted in '{field_name}': {raw_str!r}")
+
         # Disallow Windows drive letter specifications inside container commands
         if re.match(r"^[a-zA-Z]:", raw_str):
             raise ValueError(
@@ -285,8 +293,11 @@ class PytestRunner:
     @staticmethod
     def _find_summary_line(stdout: str) -> Optional[str]:
         """Searches backward from end of stdout to locate pytest's summary line."""
+        summary_re = re.compile(
+            r"\b(?:passed|failed|errors?|skipped|xfailed|xpassed|deselected|no tests ran)\b.*?\bin\s+[0-9]+(?:\.[0-9]+)?\s*s\b"
+        )
         for line in reversed(stdout.splitlines()):
-            if re.search(r"in\s+[0-9]+(?:\.[0-9]+)?\s*s", line):
+            if summary_re.search(line):
                 return line
         return None
 
@@ -297,7 +308,7 @@ class PytestRunner:
         """
         # A. Look for standard pytest FAILURES or ERRORS block in stdout
         tb_match = re.search(
-            r"(=+\s*(?:FAILURES|ERRORS)\s*=+\n[\s\S]*?)(?==+\s*short test summary info\s*=+|=+\s*[\d\w\s,]+ in [\d\.]+s\s*=+|\Z)",
+            r"(=+\s*(?:FAILURES|ERRORS)\s*=+\n[\s\S]*?)(?==+\s*warnings summary\s*=+|=+\s*short test summary info\s*=+|=+\s*[\d\w\s,]+ in [\d\.]+s\s*=+|\Z)",
             stdout,
         )
         if tb_match:
