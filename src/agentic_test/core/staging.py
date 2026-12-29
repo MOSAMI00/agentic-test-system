@@ -116,14 +116,33 @@ def _is_future_import(node: ast.stmt) -> bool:
     return isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "__future__"
 
 
+def _split_ast_lines(text: str) -> List[str]:
+    """
+    Splits source text strictly on ``\\n``, ``\\r\\n``, and ``\\r`` to match Python's
+    ``ast`` line numbering (never splitting on ``\\x0b``, ``\\x0c``, ``\\x1c``-``\\x1e``,
+    ``\\x85``, ``\\u2028``, or ``\\u2029``). Normalizes ``\\r\\n`` and ``\\r`` to ``\\n``.
+    """
+    return text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+
+def _stmt_start_line(node: ast.stmt) -> int:
+    """
+    Returns the true 1-based start line of a top-level statement, including any
+    leading decorators on ``FunctionDef``, ``AsyncFunctionDef``, or ``ClassDef``.
+    """
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.decorator_list:
+        return min(min(dec.lineno for dec in node.decorator_list), node.lineno)
+    return node.lineno
+
+
 def _statement_shares_line(node: ast.stmt, all_stmts: List[ast.stmt]) -> bool:
     """True if ``node`` shares its start or end line with another top-level statement."""
-    n_start = node.lineno
+    n_start = _stmt_start_line(node)
     n_end = node.end_lineno if node.end_lineno is not None else node.lineno
     for other in all_stmts:
         if other is node:
             continue
-        o_start = other.lineno
+        o_start = _stmt_start_line(other)
         o_end = other.end_lineno if other.end_lineno is not None else other.lineno
         if not (n_end < o_start or o_end < n_start):
             return True
@@ -138,8 +157,15 @@ def format_candidate_artifact(candidate: TestCandidate) -> str:
     - Rejects empty or whitespace-only ``candidate_code`` with ``StagingValidationError``.
     - Preserves leading shebang/encoding/comment lines (including ``# GENERATION-NOTE:``)
       and an optional module docstring above hoisted ``from __future__`` imports.
+    - Uses ``min(decorator.lineno, node.lineno)`` for decorated functions/classes so
+      imports and hoisted ``from __future__`` lines always precede the first decorator.
+    - Splits lines strictly on ``\\n``, ``\\r\\n``, and ``\\r`` to match ``ast`` line
+      numbers (form feeds, ``\\u2028``, etc. never shift ranges). Only ``\\r\\n`` and
+      ``\\r`` line endings in the body are normalized to ``\\n``.
     - Deduplicates ``candidate.imports`` entries (among themselves and against imports
       already in ``candidate_code``) at whole-statement granularity.
+    - On Python 3.12, ``ast.parse`` accepts a top-level ``from __future__`` statement
+      after other code (``compile()`` rejects it), so it is hoisted from the body.
     - Never rewrites body statements except removing hoisted ``from __future__`` lines
       that occupy their own line range.
     - If ``ast.parse`` raises ``SyntaxError``, returns the legacy text-join output
@@ -156,7 +182,7 @@ def format_candidate_artifact(candidate: TestCandidate) -> str:
     except SyntaxError:
         return _legacy_format_candidate_artifact(candidate)
 
-    body_lines = raw_body.splitlines()
+    body_lines = _split_ast_lines(raw_body)
     top_stmts = list(tree.body)
 
     # Identify optional module docstring.
@@ -171,7 +197,9 @@ def format_candidate_artifact(candidate: TestCandidate) -> str:
 
     # Determine leading header end line (shebang, encoding, leading comments, and docstring).
     first_non_doc_line = (
-        top_stmts[1].lineno if (doc_end_line and len(top_stmts) > 1) else (top_stmts[0].lineno if not doc_end_line and top_stmts else len(body_lines) + 1)
+        _stmt_start_line(top_stmts[1])
+        if (doc_end_line and len(top_stmts) > 1)
+        else (_stmt_start_line(top_stmts[0]) if not doc_end_line and top_stmts else len(body_lines) + 1)
     )
     if doc_end_line:
         header_end_idx = doc_end_line  # 0-based slice end covering through docstring

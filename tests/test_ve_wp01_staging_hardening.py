@@ -163,3 +163,30 @@ def test_conftest_mirroring_skips_symlink(tmp_path: Path) -> None:
 
     area = CandidateStagingArea(tmp_path / "s_sym", source_root=repo)
     assert area.mirror_ancestor_conftest(Path("tests/test_x.py")) == []
+
+
+def test_ex09_collision_disambiguated_symlink_rejected(tmp_path: Path) -> None:
+    staging_root = tmp_path / "staging"
+    area = CandidateStagingArea(staging_root)
+
+    # First candidate claims tests/test_a.py.
+    area.stage_candidate(_cand(cid="first", path=Path("tests/test_a.py")))
+
+    outside = tmp_path / "outside.py"
+    outside.write_text("orig = 1\n", encoding="utf-8")
+    disamb_link = area.tests_dir / "test_a_second.py"
+    try:
+        disamb_link.symlink_to(outside)
+    except (OSError, NotImplementedError):
+        pytest.skip("Symlink creation not permitted in this environment")
+
+    with pytest.raises(StagingPathError, match="symlink"):
+        area.stage_candidate(_cand(cid="second", path=Path("tests/test_a.py")))
+    assert outside.read_text(encoding="utf-8") == "orig = 1\n"
+
+
+def test_source_root_regular_file_fails_closed(tmp_path: Path) -> None:
+    file_root = tmp_path / "not_a_dir.py"
+    file_root.write_text("x = 1\n", encoding="utf-8")
+    with pytest.raises(StagingError, match="does not exist or is not a directory"):
+        CandidateStagingArea(tmp_path / "staging", source_root=file_root)

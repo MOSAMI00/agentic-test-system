@@ -113,3 +113,102 @@ def test_format_candidate_artifact_is_idempotent() -> None:
 def test_syntax_error_fallback_matches_legacy_byte_for_byte() -> None:
     cand = _cand(imports=("import pytest",), code="def test_broken(:\n    pass\n")
     assert format_candidate_artifact(cand) == _legacy_format_candidate_artifact(cand)
+
+
+# ---------------------------------------------------------------------------
+# VE-WP-01 (4/4): decorators, AST line splitting, late __future__, matrix
+# ---------------------------------------------------------------------------
+
+
+def test_decorated_body_keeps_imports_above_first_decorator() -> None:
+    code = (
+        "@pytest.mark.parametrize('x', [1, 2])\n"
+        "@pytest.fixture\n"
+        "def test_dec(x):\n"
+        "    assert x > 0\n"
+    )
+    cand = _cand(imports=("from __future__ import annotations", "import pytest"), code=code)
+    out = format_candidate_artifact(cand)
+    compile(out, "<artifact>", "exec")
+    assert out.index("from __future__ import annotations") < out.index("import pytest")
+    assert out.index("import pytest") < out.index("@pytest.mark.parametrize")
+    assert out.index("@pytest.mark.parametrize") < out.index("@pytest.fixture")
+    assert out.index("@pytest.fixture") < out.index("def test_dec(x):")
+
+
+def test_form_feed_and_u2028_do_not_shift_line_ranges() -> None:
+    code = (
+        "# comment with form feed \x0c and sep \u2028 inside\n"
+        "from __future__ import annotations\n"
+        'MSG = "a\x0cb\u2028c"\n'
+        "def test_ok() -> None:\n"
+        "    assert MSG\n"
+    )
+    cand = _cand(imports=("import pytest",), code=code)
+    out = format_candidate_artifact(cand)
+    compile(out, "<artifact>", "exec")
+    assert out.count("from __future__ import annotations") == 1
+    assert out.index("from __future__ import annotations") < out.index("import pytest")
+    assert 'MSG = "a\x0cb\u2028c"' in out
+
+
+def test_late_future_import_after_code_is_hoisted_python312() -> None:
+    code = "x = 1\nfrom __future__ import annotations\ndef test_ok() -> None:\n    assert x == 1\n"
+    cand = _cand(imports=("import pytest",), code=code)
+    out = format_candidate_artifact(cand)
+    compile(out, "<artifact>", "exec")
+    assert out.startswith("from __future__ import annotations\n\nimport pytest\n\nx = 1\n")
+
+
+@pytest.mark.parametrize("with_docstring", [False, True])
+@pytest.mark.parametrize("with_note", [False, True])
+@pytest.mark.parametrize("with_crlf", [False, True])
+@pytest.mark.parametrize(
+    "decorator_block",
+    [
+        "@pytest.mark.unit\ndef test_one() -> None:\n    assert True\n",
+        "@pytest.mark.unit\n@pytest.mark.parametrize('n', [1])\ndef test_two(n: int) -> None:\n    assert n == 1\n",
+        "@pytest.fixture\ndef helper() -> int:\n    return 1\n",
+        "@pytest.mark.unit\nclass TestSuite:\n    def test_m(self) -> None:\n        assert True\n",
+    ],
+)
+def test_format_candidate_artifact_safety_net_matrix(
+    with_docstring: bool,
+    with_note: bool,
+    with_crlf: bool,
+    decorator_block: str,
+) -> None:
+    parts = []
+    if with_note:
+        parts.append("# GENERATION-NOTE: matrix provenance")
+    if with_docstring:
+        parts.append('"""Matrix module docstring."""')
+    parts.append("from __future__ import annotations")
+    parts.append("import pytest")
+    parts.append("# note \x0c \u2028")
+    parts.append(decorator_block.rstrip())
+    body = "\n".join(parts) + "\n"
+    if with_crlf:
+        body = body.replace("\n", "\r\n")
+
+    cand = _cand(
+        imports=("from __future__ import annotations", "import pytest"),
+        code=body,
+    )
+    out = format_candidate_artifact(cand)
+    compile(out, "<artifact>", "exec")
+    assert "\r" not in out
+    assert out.count("from __future__ import annotations") == 1
+    assert out.count("import pytest") == 1
+    # Idempotence
+    assert format_candidate_artifact(_cand(imports=(), code=out)) == out
+    # Imports/future precede first decorator
+    first_dec = out.index("@pytest.")
+    assert out.index("from __future__ import annotations") < first_dec
+    assert out.index("import pytest") < first_dec
+    if with_note:
+        assert out.index("# GENERATION-NOTE: matrix provenance") < out.index("from __future__ import annotations")
+    if with_docstring:
+        assert out.index('"""Matrix module docstring."""') < out.index("from __future__ import annotations")
+    # Decorator stays directly before def/class
+    assert decorator_block.replace("\r\n", "\n").rstrip() in out
