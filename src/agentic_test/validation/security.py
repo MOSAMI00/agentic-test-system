@@ -152,6 +152,16 @@ PATH_ITERABLE_METHODS: Set[str] = {
     "rglob",
 }
 
+PATH_ITERABLE_WRAPPERS: Set[str] = {
+    "list",
+    "tuple",
+    "set",
+    "sorted",
+    "reversed",
+    "iter",
+    "enumerate",
+}
+
 VALID_MODE_CHARS: Set[str] = {"r", "w", "a", "x", "b", "t", "U", "+"}
 WRITE_MODE_CHARS: Set[str] = {"w", "a", "x", "+"}
 FORBIDDEN_VALUE_NAMES: Set[str] = FORBIDDEN_BUILTINS | {"open"}
@@ -322,13 +332,22 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         return False
 
     def _is_path_iterable_expr(self, node: ast.expr) -> bool:
-        """Returns True when an expression yields path-like items (iterdir, glob, rglob)."""
-        return (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr in PATH_ITERABLE_METHODS
-            and self._is_path_like_expr(node.func.value)
-        )
+        """Returns True when an expression yields path-like items (iterdir/glob/rglob or wrappers)."""
+        if isinstance(node, ast.Call):
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr in PATH_ITERABLE_METHODS
+                and self._is_path_like_expr(node.func.value)
+            ):
+                return True
+            if (
+                isinstance(node.func, ast.Name)
+                and node.func.id in PATH_ITERABLE_WRAPPERS
+                and node.args
+                and self._is_path_iterable_expr(node.args[0])
+            ):
+                return True
+        return False
 
     def _is_path_like_expr(self, node: ast.expr) -> bool:
         """Determines whether an expression statically evaluates to a path-like or OS/path receiver."""
@@ -341,11 +360,22 @@ class _SecurityASTVisitor(ast.NodeVisitor):
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
             return self._is_path_like_expr(node.left)
         if isinstance(node, ast.Subscript):
-            return (
+            if (
                 isinstance(node.value, ast.Attribute)
                 and node.value.attr == "parents"
                 and self._is_path_like_expr(node.value.value)
-            )
+            ):
+                return True
+            if self._is_path_iterable_expr(node.value):
+                # Indexing enumerate(path_iter) yields (int, path) tuple rather than a bare path.
+                if (
+                    isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Name)
+                    and node.value.func.id == "enumerate"
+                ):
+                    return False
+                return True
+            return False
         if isinstance(node, ast.Attribute):
             if node.attr in PATH_TRANSFORM_ATTRS and self._is_path_like_expr(node.value):
                 return True
@@ -543,6 +573,10 @@ class SecurityValidator(BaseValidator):
       tuple/list unpacking assignments propagated to a fixpoint within the module.
     - Names imported from other modules that shadow builtins (e.g., ``from re import compile``)
       are out of scope for attribute/alias tracking.
+    - Function return values are intentionally untraced (no interprocedural return-type
+      inference); container sandboxing remains the authoritative runtime boundary.
+    - ``list``, ``tuple``, ``set``, ``sorted``, ``reversed``, ``iter``, and ``enumerate``
+      wrappers around path-iterables (and non-``enumerate`` subscripts of them) are traced.
     """
 
     @property

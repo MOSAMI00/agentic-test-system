@@ -124,6 +124,14 @@ class ExecutionService:
     5. Test outcome telemetry parsing & failure traceback extraction.
     6. Coverage telemetry extraction via CoverageExtractor.
     7. Fail-closed cleanup of container, staging volume, and scratch mounts in all paths.
+
+    Thread-safety contract:
+    - ``_evidence_settings`` and ``_baseline_coverage_data`` are guarded by
+      ``_evidence_settings_lock`` (``threading.Lock``).
+    - Introspection attributes (``_last_post_source_hash``, ``_last_summary``,
+      ``_last_coverage``, and ``_last_evidence``) are per-instance, unsynchronized,
+      and intended for single-threaded callers only; concurrent callers must not rely
+      on them without external synchronization.
     """
 
     def register_evidence_settings(
@@ -444,6 +452,7 @@ class ExecutionService:
 
         scratch_dir: Optional[Path] = None
         integrity_verified = False
+        in_flight_error: Optional[BaseException] = None
         try:
             scratch_base = self._scratch_root
             if scratch_base is not None:
@@ -572,9 +581,12 @@ class ExecutionService:
                 coverage_data=baseline_cov_bytes,
             )
             return baseline_map, evidence
+        except BaseException as err:
+            in_flight_error = err
+            raise
         finally:
             if not integrity_verified:
-                self._verify_source_integrity(pre_source_hash)
+                self._verify_source_integrity(pre_source_hash, chained_cause=in_flight_error)
             if scratch_dir is not None and not self._keep_artifacts:
                 shutil.rmtree(scratch_dir, ignore_errors=True)
 

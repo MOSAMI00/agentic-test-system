@@ -199,3 +199,21 @@ def test_ex18_validate_and_normalize_path_rejects_flags_and_control_chars(bad_pa
     """_validate_and_normalize_path rejects leading '-' and ASCII control characters."""
     with pytest.raises(ValueError):
         PytestRunner._validate_and_normalize_path(bad_path, "test_path")
+
+
+# ---------------------------------------------------------------------------
+# REV-VE-06: explicit exit_code == 2 outcome parsing test
+# ---------------------------------------------------------------------------
+
+
+def test_rev_ve_06_parse_test_outcomes_exit_code_2_reports_collection_interruption() -> None:
+    """exit_code == 2 produces a collection/interruption diagnostic message."""
+    runner = PytestRunner()
+    summary = runner.parse_test_outcomes(
+        stdout="collected 0 items / 1 error\n",
+        stderr="",
+        exit_code=2,
+    )
+    assert summary.exit_code == 2
+    assert summary.errors == 1
+    assert "interrupted" in summary.status_message.lower() or "collection" in summary.status_message.lower()

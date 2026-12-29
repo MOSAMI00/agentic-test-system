@@ -89,6 +89,8 @@ def test_hash_tree_safe_unreadable_entry_fails_closed(tmp_path: Path) -> None:
     # On POSIX hosts with non-root UID, also exercise a real chmod(0o000) directory.
     if os.name == "nt":
         pytest.skip("Windows does not reliably deny owner directory reads via chmod(0o000)")
+    if getattr(os, "geteuid", lambda: -1)() == 0:
+        pytest.skip("Running as root bypasses chmod(0o000) directory permission denial")
     secret_dir.chmod(0o000)
     try:
         with pytest.raises(OSError):
@@ -341,6 +343,10 @@ def test_hash_tree_safe_fifo_raises_os_error_without_hanging(tmp_path: Path) -> 
 @pytest.mark.skipif(
     os.name == "nt",
     reason="Windows does not reliably deny owner directory reads via chmod(0o000)",
+)
+@pytest.mark.skipif(
+    getattr(os, "geteuid", lambda: -1)() == 0,
+    reason="Running as root bypasses chmod(0o000) directory permission denial",
 )
 def test_hash_tree_safe_chmod_unreadable_dir_posix(tmp_path: Path) -> None:
     root = tmp_path / "repo"

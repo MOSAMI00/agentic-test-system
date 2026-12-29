@@ -653,6 +653,10 @@ def test_ex07_baseline_run_oserror_falls_back_to_none_known_repo_files(
     sys.platform == "win32",
     reason="POSIX chmod 0o000 unreadable directory semantics are not enforced on Windows",
 )
+@pytest.mark.skipif(
+    getattr(os, "geteuid", lambda: -1)() == 0,
+    reason="Running as root bypasses chmod(0o000) directory permission denial",
+)
 def test_ex07_unreadable_directory_returns_none_posix(tmp_path: Path) -> None:
     """On POSIX, an unreadable directory during known_repo_files walk returns None without raising."""
     repo = tmp_path / "repo"
