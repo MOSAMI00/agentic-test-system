@@ -148,13 +148,20 @@ class CoverageExtractor:
         if isinstance(raw_files, dict):
             for file_path, file_data in raw_files.items():
                 if isinstance(file_data, dict):
-                    files_map[file_path] = self._parse_file_entry(file_path, file_data)
+                    parsed_file, file_err = self._parse_file_entry(file_path, file_data)
+                    if file_err is not None or parsed_file is None:
+                        return CoverageMetrics(is_valid=False, error_message=file_err)
+                    files_map[file_path] = parsed_file
 
         # 1. Primary path: extract from 'totals' section if present
         raw_totals = data.get("totals")
         if isinstance(raw_totals, dict):
-            num_statements = int(raw_totals.get("num_statements", 0))
-            covered_lines = int(raw_totals.get("covered_lines", 0))
+            covered_lines, num_statements, totals_err = self._validate_line_counts(
+                raw_totals, "Invalid coverage totals"
+            )
+            if totals_err is not None or covered_lines is None or num_statements is None:
+                return CoverageMetrics(is_valid=False, error_message=totals_err)
+
             missing_lines = int(raw_totals.get("missing_lines", 0))
             excluded_lines = int(raw_totals.get("excluded_lines", 0))
 
@@ -162,15 +169,9 @@ class CoverageExtractor:
             covered_branches = int(raw_totals.get("covered_branches", 0))
             missing_branches = int(raw_totals.get("missing_branches", 0))
 
-            # Prefer percent_covered directly reported by coverage.py if present
-            if "percent_covered" in raw_totals:
-                try:
-                    line_coverage = round(float(raw_totals["percent_covered"]), 2)
-                except (ValueError, TypeError):
-                    line_coverage = self._compute_percentage(covered_lines, num_statements)
-            else:
-                line_coverage = self._compute_percentage(covered_lines, num_statements)
-
+            # EX-03 (OD-EX-02 = A): pure line coverage ratio (covered_lines / num_statements)
+            # instead of coverage.py's percent_covered (which mixes in branch coverage).
+            line_coverage = self._compute_percentage(covered_lines, num_statements)
             branch_coverage = self._compute_percentage(covered_branches, num_branches)
 
             return CoverageMetrics(
@@ -263,15 +264,76 @@ class CoverageExtractor:
 
         return round(post_cov - pre_cov, 4)
 
-    @classmethod
-    def _parse_file_entry(cls, file_path: str, file_data: Dict[str, Any]) -> FileCoverageMetrics:
-        """Parses telemetry for a single file entry in coverage.json."""
-        summary = file_data.get("summary", {})
-        if not isinstance(summary, dict):
-            summary = {}
+    @staticmethod
+    def _validate_non_negative_int(value: Any, field_name: str, label: str) -> Tuple[Optional[int], Optional[str]]:
+        """Validates a coverage line count is a non-negative finite integer (rejecting bool)."""
+        if isinstance(value, bool):
+            return None, f"{label}: '{field_name}' cannot be bool ({value!r})."
+        if isinstance(value, int):
+            if value < 0:
+                return None, f"{label}: '{field_name}' must be non-negative, got {value}."
+            return value, None
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                return None, f"{label}: '{field_name}' must be finite, got {value!r}."
+            if not value.is_integer():
+                return None, f"{label}: '{field_name}' must be an integer count, got {value!r}."
+            int_val = int(value)
+            if int_val < 0:
+                return None, f"{label}: '{field_name}' must be non-negative, got {int_val}."
+            return int_val, None
+        return None, f"{label}: '{field_name}' must be numeric, got {type(value).__name__} ({value!r})."
 
-        num_statements = int(summary.get("num_statements", 0))
-        covered_lines = int(summary.get("covered_lines", 0))
+    @classmethod
+    def _validate_line_counts(
+        cls,
+        section: Dict[str, Any],
+        label: str,
+    ) -> Tuple[Optional[int], Optional[int], Optional[str]]:
+        """Validates required covered_lines and num_statements counts in a totals or file summary dict."""
+        if "covered_lines" not in section:
+            return None, None, f"{label}: missing required key 'covered_lines'."
+        if "num_statements" not in section:
+            return None, None, f"{label}: missing required key 'num_statements'."
+
+        covered_lines, err = cls._validate_non_negative_int(
+            section["covered_lines"], "covered_lines", label
+        )
+        if err is not None or covered_lines is None:
+            return None, None, err
+
+        num_statements, err = cls._validate_non_negative_int(
+            section["num_statements"], "num_statements", label
+        )
+        if err is not None or num_statements is None:
+            return None, None, err
+
+        if covered_lines > num_statements:
+            return (
+                None,
+                None,
+                f"{label}: 'covered_lines' ({covered_lines}) exceeds 'num_statements' ({num_statements}).",
+            )
+
+        return covered_lines, num_statements, None
+
+    @classmethod
+    def _parse_file_entry(
+        cls,
+        file_path: str,
+        file_data: Dict[str, Any],
+    ) -> Tuple[Optional[FileCoverageMetrics], Optional[str]]:
+        """Parses telemetry for a single file entry in coverage.json."""
+        summary = file_data.get("summary")
+        if not isinstance(summary, dict):
+            return None, f"Invalid coverage entry for '{file_path}': missing or non-dict 'summary'."
+
+        covered_lines, num_statements, err = cls._validate_line_counts(
+            summary, f"Invalid coverage entry for '{file_path}'"
+        )
+        if err is not None or covered_lines is None or num_statements is None:
+            return None, err
+
         missing_lines = int(summary.get("missing_lines", 0))
         excluded_lines = int(summary.get("excluded_lines", 0))
 
@@ -279,14 +341,8 @@ class CoverageExtractor:
         covered_branches = int(summary.get("covered_branches", 0))
         missing_branches = int(summary.get("missing_branches", 0))
 
-        if "percent_covered" in summary:
-            try:
-                line_coverage = round(float(summary["percent_covered"]), 2)
-            except (ValueError, TypeError):
-                line_coverage = cls._compute_percentage(covered_lines, num_statements)
-        else:
-            line_coverage = cls._compute_percentage(covered_lines, num_statements)
-
+        # EX-03 (OD-EX-02 = A): pure line coverage ratio (covered_lines / num_statements).
+        line_coverage = cls._compute_percentage(covered_lines, num_statements)
         branch_coverage = cls._compute_percentage(covered_branches, num_branches)
 
         executed_lines = [int(x) for x in file_data.get("executed_lines", []) if isinstance(x, (int, float))]
@@ -305,7 +361,7 @@ class CoverageExtractor:
             branch_coverage=branch_coverage,
             executed_lines=executed_lines,
             missing_line_numbers=missing_line_numbers,
-        )
+        ), None
 
     @staticmethod
     def _compute_percentage(numerator: int, denominator: int) -> float:
@@ -321,6 +377,7 @@ class CoverageExtractor:
         exit_code: int = 0,
         ignored_test_files: Sequence[Path] = (),
         strip_prefix: str = "/workspace/src/",
+        known_repo_files: Optional[Sequence[Union[Path, str]]] = None,
     ) -> BaselineCoverageMap:
         """
         Parses per-line dynamic coverage contexts from a coverage.json report produced
@@ -350,15 +407,29 @@ class CoverageExtractor:
         if not isinstance(files_dict, dict):
             files_dict = {}
 
+        def _normalize_known_path(raw: Union[Path, str]) -> str:
+            norm = str(raw).replace("\\", "/")
+            while norm.startswith("./"):
+                norm = norm[2:]
+            return norm
+
+        known_set: Optional[set[str]] = None
+        if known_repo_files is not None:
+            known_set = {_normalize_known_path(p) for p in known_repo_files}
+
         def _strip_mount_prefix(raw: str) -> str:
             norm = raw.replace("\\", "/")
             if strip_prefix and norm.startswith(strip_prefix):
                 norm = norm[len(strip_prefix):]
             elif strip_prefix == "/workspace/src/" and norm.startswith("src/"):
-                # coverage.py running with workdir=/workspace emits paths relative to /workspace,
-                # so the /workspace/src mount appears as a single leading 'src/' segment.
-                norm = norm[4:]
-            if norm.startswith("./"):
+                # Disambiguate leading 'src/' against known_repo_files when available (EX-07).
+                if known_set is not None:
+                    if norm not in known_set and norm[4:] in known_set:
+                        norm = norm[4:]
+                else:
+                    # Fallback when known_repo_files is not supplied.
+                    norm = norm[4:]
+            while norm.startswith("./"):
                 norm = norm[2:]
             return norm
 
@@ -378,10 +449,11 @@ class CoverageExtractor:
                     except (ValueError, TypeError):
                         continue
                     if isinstance(ctx_list, list):
+                        # EX-07 (OD-EX-02 = A): drop empty/whitespace-only coverage contexts.
                         ctxs = tuple(
-                            _strip_mount_prefix(c) if c else ""
+                            _strip_mount_prefix(c)
                             for c in ctx_list
-                            if isinstance(c, str)
+                            if isinstance(c, str) and c.strip()
                         )
                         if ctxs:
                             line_pairs.append((line_no, ctxs))

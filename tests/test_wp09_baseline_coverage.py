@@ -132,7 +132,7 @@ def test_a11c_coverage_extractor_parses_per_line_contexts(tmp_path: Path) -> Non
     assert len(cov_map.files) == 1
     assert cov_map.files[0].file_path == Path("pkg/bank.py")
     ctx_by_line = dict(cov_map.files[0].line_contexts)
-    assert ctx_by_line[5] == ("",)
+    assert 5 not in ctx_by_line
     assert ctx_by_line[3] == ("tests/test_bank.py::test_deposit|setup",)
     assert ctx_by_line[6] == ("tests/test_bank.py::test_deposit|run",)
 

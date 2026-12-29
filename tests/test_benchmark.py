@@ -510,6 +510,8 @@ def test_benchmark_dynamic_generation_pipeline(tmp_path: Path) -> None:
                         cov_file.write_text(
                             json.dumps({
                                 "totals": {
+                                    "covered_lines": 85,
+                                    "num_statements": 100,
                                     "percent_covered": 85.0,
                                     "percent_covered_display": "85",
                                 }

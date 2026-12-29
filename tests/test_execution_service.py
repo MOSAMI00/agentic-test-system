@@ -81,7 +81,7 @@ class SimulatedContainerSandboxManager(MockSandboxManager):
 
         config = self._containers[container_id]
 
-        # Simulate writing coverage.json to /workspace/output
+        # Simulate writing coverage.json (and .coverage for EX-08 --cov-append) to /workspace/output
         if self.coverage_payload is not None:
             for host_path, container_path in config.read_write_mounts.items():
                 if container_path == "/workspace/output":
@@ -89,6 +89,7 @@ class SimulatedContainerSandboxManager(MockSandboxManager):
                     (host_path / "coverage.json").write_text(
                         self.coverage_payload, encoding="utf-8"
                     )
+                    (host_path / ".coverage").write_bytes(b"SIMULATED-COV-DATA")
 
         return super().execute_command(container_id, command, workdir)
 
@@ -1015,17 +1016,12 @@ def test_all_planned_regression_paths_appear_in_each_command(source_dir: Path) -
     assert "/workspace/src/tests/test_calc.py" in baseline_cmd
     assert "/workspace/tests" not in baseline_cmd
 
-    # 2. Candidate
+    # 2. Candidate (EX-08 / OD-EX-04 = A: isolated candidate-only run)
     service.execute_candidate(plan, candidate)
     cand_cmd = sandbox.calls[1]["command"]
     assert "/workspace/tests" in cand_cmd
-    assert "/workspace/src/tests/test_math.py" in cand_cmd
-    assert "/workspace/src/tests/test_calc.py" in cand_cmd
-    # Verify order preservation
-    idx_tests = cand_cmd.index("/workspace/tests")
-    idx_math = cand_cmd.index("/workspace/src/tests/test_math.py")
-    idx_calc = cand_cmd.index("/workspace/src/tests/test_calc.py")
-    assert idx_tests < idx_math < idx_calc
+    assert "/workspace/src/tests/test_math.py" not in cand_cmd
+    assert "/workspace/src/tests/test_calc.py" not in cand_cmd
 
 
 def test_candidate_session_is_separate_from_baseline_session(source_dir: Path) -> None:
@@ -1091,9 +1087,9 @@ def test_valid_line_and_branch_coverage_deltas(source_dir: Path) -> None:
     sandbox.coverage_payload = candidate_cov_json
     cand_ev = service.execute_candidate(plan, candidate, baseline_evidence=base_ev)
 
-    assert cand_ev.line_coverage == 75.5
+    assert cand_ev.line_coverage == 75.0
     assert cand_ev.branch_coverage == 65.0
-    assert cand_ev.line_coverage_delta == 15.5
+    assert cand_ev.line_coverage_delta == 15.0
     assert cand_ev.branch_coverage_delta == 15.0
 
 

@@ -17,7 +17,7 @@ import uuid
 
 from pydantic import BaseModel, ConfigDict
 
-from agentic_test.core.paths import hash_tree_safe
+from agentic_test.core.paths import hash_tree_safe, is_excluded_path
 from agentic_test.core.models import (
     BaselineCoverageMap,
     ExecutionEvidence,
@@ -132,6 +132,7 @@ class ExecutionService:
         source_root: Union[Path, str],
         cov_source: str,
         cov_branch: bool,
+        coverage_data: Optional[bytes] = None,
     ) -> None:
         """
         Explicitly registers coverage configuration settings for an ExecutionEvidence record
@@ -142,27 +143,37 @@ class ExecutionService:
             if len(self._evidence_settings) >= 50:
                 oldest_key = next(iter(self._evidence_settings))
                 del self._evidence_settings[oldest_key]
+                self._baseline_coverage_data.pop(oldest_key, None)
 
             self._evidence_settings[evidence_id] = CoverageSettings(
                 source_root=str(Path(source_root).resolve()),
                 cov_source=cov_source,
                 cov_branch=cov_branch,
             )
+            if coverage_data is not None:
+                self._baseline_coverage_data[evidence_id] = coverage_data
 
     def get_evidence_settings(self, evidence_id: str) -> Optional[CoverageSettings]:
         """Returns the registered CoverageSettings for a given evidence record ID on this service instance."""
         with self._evidence_settings_lock:
             return self._evidence_settings.get(evidence_id)
 
+    def get_baseline_coverage_data(self, evidence_id: str) -> Optional[bytes]:
+        """Returns saved baseline .coverage bytes for seeding candidate --cov-append runs (EX-08)."""
+        with self._evidence_settings_lock:
+            return self._baseline_coverage_data.get(evidence_id)
+
     def release_evidence_settings(self, evidence_id: str) -> None:
         """Releases the registered CoverageSettings for a specific evidence record ID."""
         with self._evidence_settings_lock:
             self._evidence_settings.pop(evidence_id, None)
+            self._baseline_coverage_data.pop(evidence_id, None)
 
     def clear_evidence_settings(self) -> None:
         """Clears registered evidence coverage settings owned by this service instance."""
         with self._evidence_settings_lock:
             self._evidence_settings.clear()
+            self._baseline_coverage_data.clear()
 
     def __init__(
         self,
@@ -260,6 +271,7 @@ class ExecutionService:
         self._last_evidence: Optional[ExecutionEvidence] = None
         self._last_post_source_hash: Optional[str] = None
         self._evidence_settings: Dict[str, CoverageSettings] = {}
+        self._baseline_coverage_data: Dict[str, bytes] = {}
         self._evidence_settings_lock = threading.Lock()
 
     @property
@@ -503,12 +515,17 @@ class ExecutionService:
                 coverage_metrics = self._coverage_extractor.parse_coverage_json(
                     coverage_file, strict=False
                 )
+                baseline_cov_file = scratch_dir / ".coverage"
+                baseline_cov_bytes = baseline_cov_file.read_bytes() if baseline_cov_file.is_file() else None
+                known_repo_files = self._collect_known_repo_files()
                 baseline_map = self._coverage_extractor.parse_baseline_coverage_map(
                     coverage_file,
                     exit_code=raw_result.exit_code,
                     ignored_test_files=ignored_rel_files,
+                    known_repo_files=known_repo_files,
                 )
             else:
+                baseline_cov_bytes = None
                 coverage_metrics = CoverageMetrics(
                     line_coverage=None,
                     branch_coverage=None,
@@ -552,6 +569,7 @@ class ExecutionService:
                 source_root=self._source_root,
                 cov_source=cov_source,
                 cov_branch=self._cov_branch,
+                coverage_data=baseline_cov_bytes,
             )
             return baseline_map, evidence
         finally:
@@ -746,24 +764,35 @@ class ExecutionService:
                 scratch_dir: "/workspace/output",
             }
 
-            # 6. Construct deterministic pytest CLI tokens via PytestRunner
+            # 6. Construct deterministic pytest CLI tokens via PytestRunner.
+            # EX-08 (OD-EX-04 = A): run candidate alone (/workspace/tests) and seed baseline
+            # .coverage with --cov-append when baseline coverage data is available.
             cov_report_path = "/workspace/output/coverage.json"
+            cov_append = False
             tests_paths: List[str] = []
             if passed_candidates:
                 tests_paths.append("/workspace/tests")
-
-            for existing_test in plan.existing_tests_to_run:
-                p_str = existing_test.as_posix()
-                if not p_str.startswith("/"):
-                    tests_paths.append(f"/workspace/src/{p_str}")
-                else:
-                    tests_paths.append(p_str)
+                if baseline_evidence is not None:
+                    seeded_cov = self.get_baseline_coverage_data(baseline_evidence.evidence_id)
+                    if seeded_cov is not None:
+                        seeded_cov_path = scratch_dir / ".coverage"
+                        seeded_cov_path.write_bytes(seeded_cov)
+                        os.chmod(seeded_cov_path, 0o666)
+                        cov_append = True
+            else:
+                for existing_test in plan.existing_tests_to_run:
+                    p_str = existing_test.as_posix()
+                    if not p_str.startswith("/"):
+                        tests_paths.append(f"/workspace/src/{p_str}")
+                    else:
+                        tests_paths.append(p_str)
 
             cmd = self._runner.construct_command_for_paths(
                 tests_paths=tests_paths,
                 cov_source=self._cov_source,
                 cov_report_path=cov_report_path,
                 cov_branch=self._cov_branch,
+                cov_append=cov_append,
             )
 
             # 7. Configure sandbox confinement (INV-01)
@@ -855,6 +884,7 @@ class ExecutionService:
 
             if (
                 baseline_evidence is not None
+                and cov_append
                 and baseline_evidence.exit_code == 0
                 and raw_result.exit_code == 0
                 and coverage_metrics.is_valid
@@ -895,13 +925,18 @@ class ExecutionService:
                 created_at=datetime.now(timezone.utc),
             )
 
-            # Register coverage settings for valid baseline executions
+            # Register coverage settings (and baseline .coverage bytes for EX-08) for valid baseline executions
             if coverage_metrics.is_valid and effective_candidate_id is None:
+                baseline_cov_file = scratch_dir / ".coverage"
+                baseline_cov_bytes = (
+                    baseline_cov_file.read_bytes() if baseline_cov_file.is_file() else None
+                )
                 self.register_evidence_settings(
                     evidence_id=evidence.evidence_id,
                     source_root=self._source_root,
                     cov_source=self._cov_source,
                     cov_branch=self._cov_branch,
+                    coverage_data=baseline_cov_bytes,
                 )
 
             # Cache detailed telemetry for caller introspection
@@ -952,6 +987,45 @@ class ExecutionService:
                         f"Staging cleanup failed: {cleanup_error}"
                     ) from cleanup_error
 
+    def _collect_known_repo_files(self) -> Optional[List[Path]]:
+        """
+        Walks ``self._source_root`` without following symlinked directories, reusing
+        ``is_excluded_path`` (matching ``hash_tree_safe``). Returns ``None`` if any
+        ``OSError`` occurs during traversal so baseline capture degrades cleanly.
+        """
+        def _raise_os_error(err: OSError) -> None:
+            raise err
+
+        collected: List[Path] = []
+        try:
+            for dirpath, dirnames, filenames in os.walk(
+                self._source_root, followlinks=False, onerror=_raise_os_error
+            ):
+                dir_p = Path(dirpath)
+                kept_dirs: List[str] = []
+                for dname in sorted(dirnames):
+                    full_d = dir_p / dname
+                    rel_d = full_d.relative_to(self._source_root)
+                    if is_excluded_path(rel_d, repo_root=self._source_root):
+                        continue
+                    if os.path.islink(full_d):
+                        continue
+                    kept_dirs.append(dname)
+                dirnames[:] = kept_dirs
+
+                for fname in sorted(filenames):
+                    full_f = dir_p / fname
+                    rel_f = full_f.relative_to(self._source_root)
+                    if is_excluded_path(rel_f, repo_root=self._source_root):
+                        continue
+                    if os.path.islink(full_f):
+                        continue
+                    if full_f.is_file():
+                        collected.append(rel_f)
+        except OSError:
+            return None
+        return collected
+
     def _verify_source_integrity(
         self,
         pre_source_hash: str,
@@ -1000,7 +1074,7 @@ class ExecutionService:
         :param baseline_evidence: The baseline ExecutionEvidence record.
         :return: True if both runs used identical settings, False otherwise.
         """
-        base_settings = self._evidence_settings.get(baseline_evidence.evidence_id)
+        base_settings = self.get_evidence_settings(baseline_evidence.evidence_id)
         if base_settings is None:
             # Cannot infer comparability merely from numeric values (Requirement 6)
             return False

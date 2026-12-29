@@ -78,6 +78,7 @@ class PytestRunner:
         cov_context: Optional[str] = None,
         cov_config_path: Optional[Union[Path, str]] = None,
         ignore_paths: Sequence[Union[Path, str]] = (),
+        cov_append: bool = False,
     ) -> List[str]:
         """
         Constructs deterministic pytest CLI invocation arguments for multiple test paths.
@@ -119,6 +120,9 @@ class PytestRunner:
 
         if cov_branch:
             tokens.append("--cov-branch")
+
+        if cov_append:
+            tokens.append("--cov-append")
 
         if cov_context is not None:
             tokens.append(f"--cov-context={cov_context}")
