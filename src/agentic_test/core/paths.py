@@ -193,6 +193,24 @@ def hash_relative_files(root: Path, rel_paths: Iterable[Path]) -> str:
     return hasher.hexdigest()
 
 
+def _digest_records(records: Iterable[tuple[str, str, str]]) -> str:
+    """
+    Canonically sorts and digests ``(kind, rel_posix, payload)`` records into a
+    SHA-256 hex string using unambiguous NUL-separated UTF-8 encoding with
+    ``surrogateescape`` so undecodable filesystem bytes never fail encoding.
+    Any residual ``UnicodeEncodeError`` is surfaced as ``OSError``.
+    """
+    sorted_records = sorted(records, key=lambda item: (item[1], item[0], item[2]))
+    hasher = hashlib.sha256()
+    for kind, rel_posix, payload in sorted_records:
+        try:
+            encoded = f"{kind}\0{rel_posix}\0{payload}\0".encode("utf-8", "surrogateescape")
+        except UnicodeEncodeError as err:
+            raise OSError(f"Failed to encode tree-hash record for {rel_posix!r}: {err}") from err
+        hasher.update(encoded)
+    return hasher.hexdigest()
+
+
 def hash_tree_safe(
     root: Path,
     *,
@@ -213,9 +231,11 @@ def hash_tree_safe(
       ``stat.S_ISREG`` before reading; FIFOs, sockets, devices, or other non-regular
       entries raise ``OSError`` (fail closed) and are never opened or read.
     - Every regular file is recorded as ``("F", rel.as_posix(), sha256_hex)``.
-    - Records are sorted canonically and encoded as unambiguous NUL-separated fields
-      (``b"<kind>\\x00<posix rel>\\x00<payload>\\x00"``) so filenames containing ``:`` or
-      newlines cannot forge or collide records (NUL is forbidden in POSIX/Windows paths).
+    - Records are sorted canonically and encoded as unambiguous NUL-separated UTF-8
+      fields with ``surrogateescape`` (``b"<kind>\\x00<posix rel>\\x00<payload>\\x00"``)
+      via ``_digest_records`` so filenames containing ``:``, newlines, or undecodable
+      bytes cannot forge records or raise ``UnicodeEncodeError``. Residual encoding
+      errors surface as ``OSError``.
     - Empty directories are not part of the hash (matching ``compute_tree_hash``).
     - Default exclusion uses ``is_excluded_path(rel, repo_root=root)``.
     - Note: if ``root`` itself is a symlink to a directory, ``os.walk`` follows it;
@@ -264,11 +284,7 @@ def hash_tree_safe(
                 file_hash = hashlib.sha256(full_f.read_bytes()).hexdigest()
                 records.append(("F", rel_f.as_posix(), file_hash))
 
-    records.sort(key=lambda item: (item[1], item[0], item[2]))
-    hasher = hashlib.sha256()
-    for kind, rel_posix, payload in records:
-        hasher.update(f"{kind}\0{rel_posix}\0{payload}\0".encode("utf-8"))
-    return hasher.hexdigest()
+    return _digest_records(records)
 
 
 def decode_python_bytes(raw: bytes) -> str:

@@ -353,3 +353,48 @@ def test_hash_tree_safe_chmod_unreadable_dir_posix(tmp_path: Path) -> None:
             hash_tree_safe(root)
     finally:
         secret_dir.chmod(0o755)
+
+
+# ---------------------------------------------------------------------------
+# VE-WP-02 (3/3): _digest_records collision & surrogateescape tests
+# ---------------------------------------------------------------------------
+
+
+def test_digest_records_prevents_collisions_and_handles_surrogateescape() -> None:
+    from agentic_test.core.paths import _digest_records
+
+    # Record lists that would serialize identically under "kind:rel:payload\n":
+    rec_a = [("F", "a:dead\nL:b", "one")]
+    rec_b = [("F", "a", "dead"), ("L", "b", "one")]
+    assert _digest_records(rec_a) != _digest_records(rec_b)
+    assert _digest_records(rec_a) == _digest_records(list(rec_a))
+
+    # Surrogate-escaped bytes (e.g., POSIX raw b"\xff") encode cleanly without UnicodeEncodeError.
+    bad_name_1 = os.fsdecode(b"bad_\xff_1.py") if os.name != "nt" else "bad_\udcff_1.py"
+    bad_name_2 = os.fsdecode(b"bad_\xfe_2.py") if os.name != "nt" else "bad_\udcfe_2.py"
+    h1 = _digest_records([("F", bad_name_1, "abc")])
+    h2 = _digest_records([("F", bad_name_2, "abc")])
+    assert h1 == _digest_records([("F", bad_name_1, "abc")])
+    assert h1 != h2
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="Windows rejects undecodable raw bytes in filesystem filenames",
+)
+def test_hash_tree_safe_undecodable_filename_bytes_posix(tmp_path: Path) -> None:
+    tree_a = tmp_path / "tree_a"
+    tree_b = tmp_path / "tree_b"
+    tree_a.mkdir()
+    tree_b.mkdir()
+
+    name_a = os.fsdecode(b"file_\xff_a.py")
+    name_b = os.fsdecode(b"file_\xfe_b.py")
+    (tree_a / name_a).write_text("x = 1\n", encoding="utf-8")
+    (tree_b / name_b).write_text("x = 1\n", encoding="utf-8")
+
+    ha1 = hash_tree_safe(tree_a)
+    ha2 = hash_tree_safe(tree_a)
+    hb = hash_tree_safe(tree_b)
+    assert ha1 == ha2
+    assert ha1 != hb
