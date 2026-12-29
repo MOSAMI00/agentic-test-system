@@ -11,14 +11,57 @@ downstream orchestrator gates.
 """
 
 import ast
+import os
 from pathlib import Path
 import re
 import shutil
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from agentic_test.core.models import TestCandidate, ValidationStatus
+from agentic_test.core.paths import is_safe_repo_file
 
 MARKER_FILENAME = ".agentic_staging_marker"
+
+
+def _apply_ro_permissions(path: Path, is_dir: bool) -> None:
+    """
+    Applies explicit POSIX permissions for read-only mounted staging paths (OD-EX-03 = A):
+    ``0o755`` for staged directories and ``0o644`` for staged files.
+    Note: on Windows, ``os.chmod`` toggles only the read-only attribute and does not
+    enforce POSIX mode bits.
+    """
+    os.chmod(path, 0o755 if is_dir else 0o644)
+
+
+def _assert_no_symlink_in_path(path: Path, stop_at: Optional[Path] = None) -> None:
+    """
+    Inspects every unresolved path component of ``path`` (walking upward until
+    ``stop_at`` or the filesystem root) for symlinks **before** calling ``.resolve()``.
+    """
+    curr = path
+    while True:
+        if os.path.islink(curr):
+            raise StagingPathError(f"Refusing to write to or through symlink: {curr}")
+        if stop_at is not None and curr == stop_at:
+            break
+        parent = curr.parent
+        if parent == curr:
+            break
+        curr = parent
+
+
+def _mkdir_ro_chain(target_dir: Path, base_dir: Path) -> None:
+    """Creates ``target_dir`` under ``base_dir`` and applies ``0o755`` to every created/existing dir."""
+    rel_parts = target_dir.relative_to(base_dir).parts if target_dir != base_dir else ()
+    curr = base_dir
+    if not curr.exists():
+        curr.mkdir(parents=True, exist_ok=True)
+    _apply_ro_permissions(curr, is_dir=True)
+    for part in rel_parts:
+        curr = curr / part
+        if not curr.exists():
+            curr.mkdir(exist_ok=True)
+        _apply_ro_permissions(curr, is_dir=True)
 
 
 class StagingError(Exception):
@@ -235,19 +278,34 @@ class CandidateStagingArea:
     6. Fail-closed and idempotent cleanup semantics via ownership marker.
     """
 
-    def __init__(self, staging_root: Path, auto_cleanup: bool = False) -> None:
+    def __init__(
+        self,
+        staging_root: Path,
+        auto_cleanup: bool = False,
+        source_root: Optional[Path] = None,
+        test_paths: Tuple[Path, ...] = (),
+    ) -> None:
         """
         Initializes the candidate staging area.
 
         :param staging_root: Root directory for run artifacts (e.g. .agentic_test/runs/<run_id>/).
         :param auto_cleanup: If True, cleans up staging directory on context exit.
-        :raises StagingPathError: If staging_root is a symlink.
-        :raises StagingError: If staging_root is a home directory, root anchor, or pre-existing unmarked directory.
+        :param source_root: Optional repository root for overlap checks (EX-17) and safe
+                            ``conftest.py`` mirroring (OD-EX-05 = A).
+        :param test_paths: Optional configured ``ProjectLayout.test_paths`` roots to strip
+                           alongside ``"tests"`` (OD-EX-05 = A).
+        :raises StagingPathError: If staging_root or any parent component is a symlink.
+        :raises StagingError: If staging_root is a home directory, root anchor, overlaps
+                              ``source_root`` (outside ``.agentic_test``), or is a pre-existing
+                              unmarked directory.
         """
+        # EX-09: preserve exact leaf message for existing contract, then check every unresolved ancestor.
         if staging_root.is_symlink():
             raise StagingPathError(f"Staging root must not be a symlink: {staging_root}")
+        raw_root = staging_root if staging_root.is_absolute() else (Path.cwd() / staging_root)
+        _assert_no_symlink_in_path(raw_root)
 
-        self._staging_root: Path = staging_root.resolve()
+        self._staging_root: Path = raw_root.resolve()
 
         # Fail-closed safety guards: protect system roots and user home
         try:
@@ -260,6 +318,30 @@ class CandidateStagingArea:
         if len(self._staging_root.parts) <= 1 or self._staging_root == Path(self._staging_root.anchor):
             raise StagingError(f"Staging root cannot be a system drive or root anchor: {self._staging_root}")
 
+        # EX-17: validate optional source_root and reject overlap outside .agentic_test.
+        self._source_root: Optional[Path] = None
+        if source_root is not None:
+            resolved_source = source_root.resolve()
+            if not resolved_source.exists() or not resolved_source.is_dir():
+                raise StagingError(f"source_root does not exist or is not a directory: {resolved_source}")
+            agentic_dir = resolved_source / ".agentic_test"
+            inside_agentic_dir = (
+                self._staging_root == agentic_dir
+                or self._staging_root.is_relative_to(agentic_dir)
+            )
+            overlaps = (
+                self._staging_root == resolved_source
+                or resolved_source.is_relative_to(self._staging_root)
+                or self._staging_root.is_relative_to(resolved_source)
+            )
+            if overlaps and not inside_agentic_dir:
+                raise StagingError(
+                    f"Staging root '{self._staging_root}' overlaps source_root '{resolved_source}' "
+                    "outside '.agentic_test'."
+                )
+            self._source_root = resolved_source
+
+        self._test_paths: Tuple[Path, ...] = tuple(test_paths)
         self._marker_file: Path = self._staging_root / MARKER_FILENAME
         self._tests_dir: Path = self._staging_root / "tests"
         self._auto_cleanup: bool = auto_cleanup
@@ -267,7 +349,7 @@ class CandidateStagingArea:
         self._candidate_to_path: Dict[str, Path] = {}
         self._path_to_candidate: Dict[Path, str] = {}
 
-        # Establish staging root ownership with marker
+        # Establish staging root ownership with marker and explicit :ro dir/file modes.
         if self._staging_root.exists():
             if not self._marker_file.exists():
                 # Directory exists; only accept if completely empty, otherwise reject as foreign
@@ -276,9 +358,13 @@ class CandidateStagingArea:
                         f"Staging root '{self._staging_root}' is a pre-existing unmarked non-empty directory."
                     )
                 self._marker_file.write_text("agentic-staging-area\n", encoding="utf-8")
+                _apply_ro_permissions(self._marker_file, is_dir=False)
+            _apply_ro_permissions(self._staging_root, is_dir=True)
         else:
             self._staging_root.mkdir(parents=True, exist_ok=True)
+            _apply_ro_permissions(self._staging_root, is_dir=True)
             self._marker_file.write_text("agentic-staging-area\n", encoding="utf-8")
+            _apply_ro_permissions(self._marker_file, is_dir=False)
 
     @property
     def staging_root(self) -> Path:
@@ -319,9 +405,16 @@ class CandidateStagingArea:
         if ".." in normalized_path.parts:
             raise StagingPathError(f"Path traversal ('..') rejected: {path}")
 
-        # 4. Strip redundant leading 'tests' folder if already specified by generator
+        # 4. Strip redundant leading configured test_paths root (or default 'tests')
         parts = list(normalized_path.parts)
-        if parts and parts[0] == "tests":
+        matched_root = False
+        for tp in self._test_paths:
+            tp_parts = [p for p in Path(str(tp).replace("\\", "/")).parts if p and p != "."]
+            if tp_parts and parts[: len(tp_parts)] == tp_parts:
+                parts = parts[len(tp_parts) :]
+                matched_root = True
+                break
+        if not matched_root and parts and parts[0] == "tests":
             parts = parts[1:]
 
         if not parts:
@@ -329,18 +422,75 @@ class CandidateStagingArea:
 
         return Path(*parts)
 
+    def _matched_test_root(self, path: Path) -> Optional[Path]:
+        """Returns the matching ``test_paths`` root (or ``Path('tests')``) inside ``source_root``."""
+        norm_parts = list(Path(str(path).replace("\\", "/")).parts)
+        for tp in self._test_paths:
+            tp_parts = [p for p in Path(str(tp).replace("\\", "/")).parts if p and p != "."]
+            if tp_parts and norm_parts[: len(tp_parts)] == tp_parts:
+                return Path(*tp_parts)
+        if norm_parts and norm_parts[0] == "tests":
+            return Path("tests")
+        if self._test_paths:
+            first_parts = [p for p in Path(str(self._test_paths[0]).replace("\\", "/")).parts if p and p != "."]
+            if first_parts:
+                return Path(*first_parts)
+        return Path("tests")
+
+    def mirror_ancestor_conftest(self, candidate_rel_path: Path) -> List[Path]:
+        """
+        Mirrors safe ancestor ``conftest.py`` files for the directory chain **inside**
+        the configured ``test_paths`` root (or ``tests`` by default), from that root down
+        to the candidate's directory (never the repository-root ``conftest.py``).
+
+        - With ``source_root=None``, mirrors nothing and returns ``[]``.
+        - Verifies every candidate source file with ``is_safe_repo_file`` (rejecting
+          symlinks and path escapes).
+        - Applies ``0o755`` to created staging dirs and ``0o644`` to copied files.
+        """
+        if self._source_root is None:
+            return []
+        if not self._source_root.exists() or not self._source_root.is_dir():
+            raise StagingError(f"source_root does not exist or is not a directory: {self._source_root}")
+
+        test_root = self._matched_test_root(candidate_rel_path)
+        if test_root is None:
+            return []
+
+        rel_inside = self._normalize_relative_path(candidate_rel_path)
+        # Directory chain inside test_root from root down to candidate parent directory.
+        chain: List[Path] = [Path(".")]
+        curr_sub = Path(".")
+        for part in rel_inside.parent.parts:
+            if part in ("", "."):
+                continue
+            curr_sub = Path(part) if curr_sub == Path(".") else (curr_sub / part)
+            chain.append(Path(curr_sub))
+
+        copied: List[Path] = []
+        for sub_dir in chain:
+            src_rel = (test_root / "conftest.py") if sub_dir == Path(".") else (test_root / sub_dir / "conftest.py")
+            if not is_safe_repo_file(self._source_root, src_rel):
+                continue
+            src_full = self._source_root / src_rel
+            dest_dir = self._tests_dir if sub_dir == Path(".") else (self._tests_dir / sub_dir)
+            dest_file = dest_dir / "conftest.py"
+            _assert_no_symlink_in_path(dest_file, stop_at=self._staging_root)
+            _mkdir_ro_chain(dest_dir, self._staging_root)
+            dest_file.write_bytes(src_full.read_bytes())
+            _apply_ro_permissions(dest_file, is_dir=False)
+            copied.append(dest_file)
+        return copied
+
     def _assert_no_symlink_components(self, target_path: Path) -> None:
         """
-        Verifies that neither target_path nor any of its existing parent directories are symlinks.
+        Verifies that neither target_path nor any of its parent directories (unresolved)
+        are symlinks before resolving.
 
         :param target_path: Destination path to inspect.
         :raises StagingPathError: If any path component is a symlink.
         """
-        curr: Path = target_path
-        while curr != self._tests_dir and curr != self._staging_root and curr != curr.parent:
-            if curr.is_symlink():
-                raise StagingPathError(f"Refusing to write to or through symlink: {curr}")
-            curr = curr.parent
+        _assert_no_symlink_in_path(target_path, stop_at=self._staging_root)
 
     def _write_candidate_artifact(self, candidate: TestCandidate) -> Path:
         """
@@ -350,14 +500,18 @@ class CandidateStagingArea:
         if candidate.candidate_id in self._candidate_to_path:
             target_path = self._candidate_to_path[candidate.candidate_id]
             self._assert_no_symlink_components(target_path)
-            target_path.parent.mkdir(parents=True, exist_ok=True)
+            _mkdir_ro_chain(target_path.parent, self._staging_root)
             artifact_content = format_candidate_artifact(candidate)
             target_path.write_text(artifact_content, encoding="utf-8")
+            _apply_ro_permissions(target_path, is_dir=False)
             return target_path
 
         # Validate and normalize path
         rel_path = self._normalize_relative_path(candidate.test_file_path)
-        candidate_dest = (self._tests_dir / rel_path).resolve()
+        unresolved_dest = self._tests_dir / rel_path
+        # EX-09: check every unresolved component BEFORE calling resolve().
+        self._assert_no_symlink_components(unresolved_dest)
+        candidate_dest = unresolved_dest.resolve()
 
         # Enforce boundary: must reside strictly under staging_root / tests
         if not candidate_dest.is_relative_to(self._tests_dir):
@@ -371,23 +525,24 @@ class CandidateStagingArea:
             suffix = candidate_dest.suffix or ".py"
             # Sanitize candidate_id to strictly alphanumeric/underscore characters
             safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", candidate.candidate_id)
-            candidate_dest = candidate_dest.parent / f"{stem}_{safe_id}{suffix}"
+            unresolved_disamb = candidate_dest.parent / f"{stem}_{safe_id}{suffix}"
+            # EX-09: check disambiguated path BEFORE resolve().
+            self._assert_no_symlink_components(unresolved_disamb)
+            candidate_dest = unresolved_disamb.resolve()
 
             # Re-verify disambiguated path boundary
-            if not candidate_dest.resolve().is_relative_to(self._tests_dir):
+            if not candidate_dest.is_relative_to(self._tests_dir):
                 raise StagingPathError(
                     f"Disambiguated destination '{candidate_dest}' escapes staging tests directory."
                 )
 
-        # Reject any symlinks along the path
-        self._assert_no_symlink_components(candidate_dest)
+        # Ensure parent directory exists under staging root with explicit 0o755 mode
+        _mkdir_ro_chain(candidate_dest.parent, self._staging_root)
 
-        # Ensure parent directory exists under staging root
-        candidate_dest.parent.mkdir(parents=True, exist_ok=True)
-
-        # Write single artifact (imports + code)
+        # Write single artifact (imports + code) with explicit 0o644 mode
         artifact_content = format_candidate_artifact(candidate)
         candidate_dest.write_text(artifact_content, encoding="utf-8")
+        _apply_ro_permissions(candidate_dest, is_dir=False)
 
         # Register mappings
         self._candidate_to_path[candidate.candidate_id] = candidate_dest
@@ -465,13 +620,16 @@ class CandidateStagingArea:
         """Returns the staged path for a candidate ID, or None if not staged."""
         return self._candidate_to_path.get(candidate_id)
 
-    def cleanup(self) -> None:
+    def cleanup(self, strict: bool = False) -> None:
         """
         Safely and idempotently removes the staging root and all its contents.
 
         Fails closed:
         - Refuses to delete if staging root is unmarked (missing marker file).
         - Refuses to delete system root, user home, or drive root.
+        - With ``strict=False`` (default), preserves legacy behavior identically.
+        - With ``strict=True``, verifies directory removal after ``shutil.rmtree``;
+          raises ``StagingError`` and preserves internal registries if still present.
         """
         if not self._staging_root.exists():
             return
@@ -494,6 +652,8 @@ class CandidateStagingArea:
             pass
 
         shutil.rmtree(resolved, ignore_errors=True)
+        if strict and resolved.exists():
+            raise StagingError(f"Failed to remove staging directory: {resolved}")
         self._candidate_to_path.clear()
         self._path_to_candidate.clear()
 
