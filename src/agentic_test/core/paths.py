@@ -8,6 +8,7 @@ import hashlib
 import io
 import os
 from pathlib import Path
+import stat
 import tokenize
 from typing import Callable, Iterable, Optional, Set
 
@@ -206,10 +207,16 @@ def hash_tree_safe(
     - Traverses with ``os.walk(root, followlinks=False, onerror=...)`` so symlinks
       beneath ``root`` are NEVER dereferenced.
     - Every symlink (file symlink, directory symlink, dangling symlink, external symlink)
-      found in ``dirnames`` or ``filenames`` is hashed literally as
-      ``f"L:{rel.as_posix()}:{os.readlink(full_path)}\\n"``.
-    - Every regular file is hashed as ``f"F:{rel.as_posix()}:{sha256_hex}\\n"``.
-    - Records are sorted canonically before hashing.
+      found in ``dirnames`` or ``filenames`` is recorded literally without dereferencing
+      as ``("L", rel.as_posix(), os.readlink(full_path))``.
+    - Every non-symlink entry in ``filenames`` is checked with ``os.lstat`` and
+      ``stat.S_ISREG`` before reading; FIFOs, sockets, devices, or other non-regular
+      entries raise ``OSError`` (fail closed) and are never opened or read.
+    - Every regular file is recorded as ``("F", rel.as_posix(), sha256_hex)``.
+    - Records are sorted canonically and encoded as unambiguous NUL-separated fields
+      (``b"<kind>\\x00<posix rel>\\x00<payload>\\x00"``) so filenames containing ``:`` or
+      newlines cannot forge or collide records (NUL is forbidden in POSIX/Windows paths).
+    - Empty directories are not part of the hash (matching ``compute_tree_hash``).
     - Default exclusion uses ``is_excluded_path(rel, repo_root=root)``.
     - Note: if ``root`` itself is a symlink to a directory, ``os.walk`` follows it;
       this helper intentionally documents rather than rejects that case.
@@ -251,13 +258,16 @@ def hash_tree_safe(
                 target = os.readlink(full_f)
                 records.append(("L", rel_f.as_posix(), target))
             else:
+                st = os.lstat(full_f)
+                if not stat.S_ISREG(st.st_mode):
+                    raise OSError(f"Non-regular file encountered during tree hashing: {full_f}")
                 file_hash = hashlib.sha256(full_f.read_bytes()).hexdigest()
                 records.append(("F", rel_f.as_posix(), file_hash))
 
     records.sort(key=lambda item: (item[1], item[0], item[2]))
     hasher = hashlib.sha256()
     for kind, rel_posix, payload in records:
-        hasher.update(f"{kind}:{rel_posix}:{payload}\n".encode("utf-8"))
+        hasher.update(f"{kind}\0{rel_posix}\0{payload}\0".encode("utf-8"))
     return hasher.hexdigest()
 
 

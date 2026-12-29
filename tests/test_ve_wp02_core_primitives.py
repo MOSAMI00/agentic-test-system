@@ -233,3 +233,123 @@ def test_sandbox_config_mutable_dict_behavior_documented() -> None:
     # Because mount/env fields remain Dict (Q1), hashing SandboxConfig raises TypeError.
     with pytest.raises(TypeError, match="unhashable type"):
         hash(config)
+
+
+# ---------------------------------------------------------------------------
+# VE-WP-02 (2/2): hardened hash_tree_safe tests
+# ---------------------------------------------------------------------------
+
+
+def test_hash_tree_safe_empty_directories_excluded_from_hash(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+    h_before = hash_tree_safe(root)
+    (root / "empty_sub" / "nested_empty").mkdir(parents=True)
+    h_after = hash_tree_safe(root)
+    assert h_after == h_before
+
+
+def test_hash_tree_safe_unreadable_dir_real_os_walk_onerror(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    secret_dir = root / "secret_dir"
+    secret_dir.mkdir(parents=True)
+    (root / "ok.py").write_text("ok = True\n", encoding="utf-8")
+
+    real_scandir = os.scandir
+
+    def _scandir_fail(path: Any = ".") -> Any:
+        if Path(path) == secret_dir:
+            raise PermissionError(13, "Permission denied", str(secret_dir))
+        return real_scandir(path)
+
+    # Exercises the REAL stdlib os.walk onerror callback cross-platform.
+    with patch("os.scandir", side_effect=_scandir_fail):
+        with pytest.raises(OSError, match="Permission denied"):
+            hash_tree_safe(root)
+
+
+def test_hash_tree_safe_unreadable_file_fails_closed(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    target = root / "locked.py"
+    target.write_text("secret = 1\n", encoding="utf-8")
+
+    real_read_bytes = Path.read_bytes
+
+    def _read_fail(self: Path) -> bytes:
+        if self == target:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_read_bytes(self)
+
+    with patch.object(Path, "read_bytes", _read_fail):
+        with pytest.raises(OSError, match="Permission denied"):
+            hash_tree_safe(root)
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="POSIX filenames with ':' and newline are not permitted on Windows",
+)
+def test_hash_tree_safe_crafted_names_unambiguous_records(tmp_path: Path) -> None:
+    tree_a = tmp_path / "tree_a"
+    tree_b = tmp_path / "tree_b"
+    tree_a.mkdir()
+    tree_b.mkdir()
+
+    # Crafted name containing ':' and newline that could forge old "kind:rel:payload\n" records.
+    (tree_a / "a:dead\nL:b").write_text("one", encoding="utf-8")
+    (tree_b / "a").write_text("dead", encoding="utf-8")
+    (tree_b / "b").write_text("one", encoding="utf-8")
+
+    ha1 = hash_tree_safe(tree_a)
+    ha2 = hash_tree_safe(tree_a)
+    hb = hash_tree_safe(tree_b)
+    assert ha1 == ha2
+    assert ha1 != hb
+
+
+@pytest.mark.skipif(os.name == "nt", reason="os.mkfifo is POSIX-only")
+def test_hash_tree_safe_fifo_raises_os_error_without_hanging(tmp_path: Path) -> None:
+    import signal
+
+    mkfifo_fn = getattr(os, "mkfifo", None)
+    sigalrm = getattr(signal, "SIGALRM", None)
+    alarm_fn = getattr(signal, "alarm", None)
+    if mkfifo_fn is None or sigalrm is None or alarm_fn is None:
+        pytest.skip("POSIX mkfifo/SIGALRM unavailable in this environment")
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    fifo_path = root / "pipe.fifo"
+    mkfifo_fn(fifo_path)
+
+    def _timeout(_signum: int, _frame: Any) -> None:
+        raise TimeoutError("hash_tree_safe hung on FIFO entry")
+
+    old_handler = signal.signal(sigalrm, _timeout)
+    alarm_fn(5)
+    try:
+        with pytest.raises(OSError, match="Non-regular file"):
+            hash_tree_safe(root)
+    finally:
+        alarm_fn(0)
+        signal.signal(sigalrm, old_handler)
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="Windows does not reliably deny owner directory reads via chmod(0o000)",
+)
+def test_hash_tree_safe_chmod_unreadable_dir_posix(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    secret_dir = root / "secret_dir"
+    secret_dir.mkdir(parents=True)
+    (secret_dir / "hidden.py").write_text("x = 1\n", encoding="utf-8")
+    secret_dir.chmod(0o000)
+    try:
+        with pytest.raises(OSError):
+            hash_tree_safe(root)
+    finally:
+        secret_dir.chmod(0o755)
