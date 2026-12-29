@@ -258,6 +258,7 @@ class ExecutionService:
         self._last_summary: Optional[TestRunSummary] = None
         self._last_coverage: Optional[CoverageMetrics] = None
         self._last_evidence: Optional[ExecutionEvidence] = None
+        self._last_post_source_hash: Optional[str] = None
         self._evidence_settings: Dict[str, CoverageSettings] = {}
         self._evidence_settings_lock = threading.Lock()
 
@@ -592,6 +593,14 @@ class ExecutionService:
 
         evidences: List[ExecutionEvidence] = []
         try:
+            chained_hash = compute_tree_hash(self._source_root)
+        except Exception as err:
+            raise SourceIntegrityError(
+                f"Safety Invariant INV-02 violated: Failed to compute pre-execution source hash "
+                f"for '{self._source_root}': {err}"
+            ) from err
+
+        try:
             for cand in candidates:
                 ev = self.execute(
                     plan=plan,
@@ -600,8 +609,11 @@ class ExecutionService:
                     candidate_id=cand.candidate_id,
                     baseline_evidence=baseline_evidence,
                     release_baseline=False,
+                    _pre_source_hash=chained_hash,
                 )
                 evidences.append(ev)
+                if self._last_post_source_hash is not None:
+                    chained_hash = self._last_post_source_hash
             return tuple(evidences)
         finally:
             if release_baseline and baseline_evidence is not None:
@@ -615,6 +627,7 @@ class ExecutionService:
         candidate_id: Optional[str] = None,
         baseline_evidence: Optional[ExecutionEvidence] = None,
         release_baseline: bool = True,
+        _pre_source_hash: Optional[str] = None,
     ) -> ExecutionEvidence:
         """
         Orchestrates full sandboxed container execution and returns ExecutionEvidence.
@@ -672,13 +685,16 @@ class ExecutionService:
             effective_candidate_id = None
 
         # 3. Step 1 of UC-05: Source integrity pre-hash recording (INV-02)
-        try:
-            pre_source_hash = compute_tree_hash(self._source_root)
-        except Exception as err:
-            raise SourceIntegrityError(
-                f"Safety Invariant INV-02 violated: Failed to compute pre-execution source hash "
-                f"for '{self._source_root}': {err}"
-            ) from err
+        if _pre_source_hash is not None:
+            pre_source_hash = _pre_source_hash
+        else:
+            try:
+                pre_source_hash = compute_tree_hash(self._source_root)
+            except Exception as err:
+                raise SourceIntegrityError(
+                    f"Safety Invariant INV-02 violated: Failed to compute pre-execution source hash "
+                    f"for '{self._source_root}': {err}"
+                ) from err
 
         # 4. Set up ephemeral staging area and scratch output directory
         staging_area: Optional[CandidateStagingArea] = None
@@ -972,6 +988,7 @@ class ExecutionService:
             if chained_cause is not None:
                 raise SourceIntegrityError(msg) from chained_cause
             raise SourceIntegrityError(msg)
+        self._last_post_source_hash = post_source_hash
 
     def _verify_settings_comparable(self, baseline_evidence: ExecutionEvidence) -> bool:
         """
