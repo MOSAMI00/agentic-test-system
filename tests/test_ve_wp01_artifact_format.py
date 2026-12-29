@@ -163,6 +163,11 @@ def test_late_future_import_after_code_is_hoisted_python312() -> None:
 @pytest.mark.parametrize("with_docstring", [False, True])
 @pytest.mark.parametrize("with_note", [False, True])
 @pytest.mark.parametrize("with_crlf", [False, True])
+@pytest.mark.parametrize("with_body_preamble", [False, True])
+@pytest.mark.parametrize(
+    "ctrl_placement",
+    ["after_future", "before_future_comment", "before_future_string"],
+)
 @pytest.mark.parametrize(
     "decorator_block",
     [
@@ -176,16 +181,24 @@ def test_format_candidate_artifact_safety_net_matrix(
     with_docstring: bool,
     with_note: bool,
     with_crlf: bool,
+    with_body_preamble: bool,
+    ctrl_placement: str,
     decorator_block: str,
 ) -> None:
     parts = []
     if with_note:
         parts.append("# GENERATION-NOTE: matrix provenance")
-    if with_docstring:
+    if ctrl_placement == "before_future_comment":
+        parts.append("# note \x0c \u2028")
+    if ctrl_placement == "before_future_string":
+        parts.append('"""doc \x0c \u2028"""')
+    elif with_docstring:
         parts.append('"""Matrix module docstring."""')
-    parts.append("from __future__ import annotations")
-    parts.append("import pytest")
-    parts.append("# note \x0c \u2028")
+    if with_body_preamble:
+        parts.append("from __future__ import annotations")
+        parts.append("import pytest")
+    if ctrl_placement == "after_future":
+        parts.append("# note \x0c \u2028")
     parts.append(decorator_block.rstrip())
     body = "\n".join(parts) + "\n"
     if with_crlf:
@@ -208,7 +221,9 @@ def test_format_candidate_artifact_safety_net_matrix(
     assert out.index("import pytest") < first_dec
     if with_note:
         assert out.index("# GENERATION-NOTE: matrix provenance") < out.index("from __future__ import annotations")
-    if with_docstring:
+    if ctrl_placement == "before_future_string":
+        assert out.index('"""doc \x0c \u2028"""') < out.index("from __future__ import annotations")
+    elif with_docstring:
         assert out.index('"""Matrix module docstring."""') < out.index("from __future__ import annotations")
     # Decorator stays directly before def/class
     assert decorator_block.replace("\r\n", "\n").rstrip() in out
