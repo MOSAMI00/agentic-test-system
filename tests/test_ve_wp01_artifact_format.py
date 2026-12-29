@@ -1,0 +1,115 @@
+"""
+Focused unit tests for VE-WP-01 (2/3) format_candidate_artifact (EX-02 / VA-03).
+"""
+
+import ast
+from pathlib import Path
+from typing import Tuple
+
+import pytest
+
+from agentic_test.core.models import TestCandidate, ValidationStatus
+from agentic_test.core.staging import (
+    StagingValidationError,
+    _legacy_format_candidate_artifact,
+    format_candidate_artifact,
+)
+
+
+def _cand(
+    code: str,
+    imports: Tuple[str, ...] = (),
+) -> TestCandidate:
+    return TestCandidate(
+        candidate_id="cand_fmt",
+        run_id="run_fmt",
+        target_symbol_name="pkg.mod.fn",
+        test_file_path=Path("tests/test_mod.py"),
+        candidate_code=code,
+        imports=imports,
+        validation_status=ValidationStatus.PASSED,
+    )
+
+
+def test_future_import_hoisted_without_docstring() -> None:
+    cand = _cand(
+        imports=("import pytest",),
+        code="from __future__ import annotations\n\ndef test_ok() -> None:\n    assert True\n",
+    )
+    out = format_candidate_artifact(cand)
+    ast.parse(out)
+    assert out.startswith("from __future__ import annotations\n\nimport pytest\n\ndef test_ok()")
+
+
+def test_future_import_hoisted_after_docstring_and_generation_note() -> None:
+    cand = _cand(
+        imports=("from __future__ import annotations", "import pytest"),
+        code=(
+            "# GENERATION-NOTE: sample provenance\n"
+            '"""Module docstring."""\n'
+            "from __future__ import annotations\n"
+            "def test_ok() -> None:\n"
+            "    assert True\n"
+        ),
+    )
+    out = format_candidate_artifact(cand)
+    ast.parse(out)
+    assert out.count("from __future__ import annotations") == 1
+    assert out.index("# GENERATION-NOTE: sample provenance") < out.index('"""Module docstring."""')
+    assert out.index('"""Module docstring."""') < out.index("from __future__ import annotations")
+    assert out.index("from __future__ import annotations") < out.index("import pytest")
+
+
+def test_duplicate_imports_removed_whole_statement_and_aliases_distinct() -> None:
+    cand = _cand(
+        imports=(
+            "import pytest",
+            "import pytest",
+            "import json as j",
+            "from pkg import a, b",
+        ),
+        code=(
+            "import pytest\n"
+            "import json\n"
+            "from pkg import a\n"
+            "def test_ok():\n"
+            "    assert True\n"
+        ),
+    )
+    out = format_candidate_artifact(cand)
+    ast.parse(out)
+    assert out.count("import pytest") == 1
+    assert "import json as j" in out
+    assert "import json\n" in out
+    assert "from pkg import a, b" in out
+    assert "from pkg import a\n" in out
+
+
+def test_body_untouched_and_same_line_future_untouched() -> None:
+    body = "from __future__ import annotations; x = 1\ndef test_ok():  # keep comment\n    assert x == 1\n"
+    cand = _cand(imports=("import pytest",), code=body)
+    out = format_candidate_artifact(cand)
+    assert "from __future__ import annotations; x = 1" in out
+    assert "def test_ok():  # keep comment" in out
+
+
+@pytest.mark.parametrize("empty_code", ["", "   \n\t  "])
+def test_empty_or_whitespace_code_raises(empty_code: str) -> None:
+    cand = _cand(imports=("import pytest",), code=empty_code)
+    with pytest.raises(StagingValidationError, match="candidate_code is empty or whitespace"):
+        format_candidate_artifact(cand)
+
+
+def test_format_candidate_artifact_is_idempotent() -> None:
+    cand = _cand(
+        imports=("import pytest", "from __future__ import annotations"),
+        code="# GENERATION-NOTE: ok\nfrom __future__ import annotations\nimport pytest\ndef test_ok():\n    assert True\n",
+    )
+    first = format_candidate_artifact(cand)
+    second = format_candidate_artifact(_cand(imports=(), code=first))
+    assert second == first
+
+
+def test_syntax_error_fallback_matches_legacy_byte_for_byte() -> None:
+    cand = _cand(imports=("import pytest",), code="def test_broken(:\n    pass\n")
+    assert format_candidate_artifact(cand) == _legacy_format_candidate_artifact(cand)

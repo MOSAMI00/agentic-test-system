@@ -10,10 +10,11 @@ Container collection and dynamic test execution require separate, explicit
 downstream orchestrator gates.
 """
 
+import ast
 from pathlib import Path
 import re
 import shutil
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from agentic_test.core.models import TestCandidate, ValidationStatus
 
@@ -35,25 +36,185 @@ class StagingValidationError(StagingError):
     pass
 
 
-def format_candidate_artifact(candidate: TestCandidate) -> str:
-    """
-    Combines candidate imports and test code into a single Python source artifact.
-
-    :param candidate: Statically validated TestCandidate entity.
-    :return: Formatted Python source string with imports followed by test body.
-    """
+def _legacy_format_candidate_artifact(candidate: TestCandidate) -> str:
+    """Legacy text-join fallback used byte-for-byte when ``candidate_code`` fails ``ast.parse``."""
     sections: List[str] = []
-
-    # 1. Imports block
     if candidate.imports:
         import_lines = [imp.strip() for imp in candidate.imports if imp.strip()]
         if import_lines:
             sections.append("\n".join(import_lines))
-
-    # 2. Candidate code
     code = candidate.candidate_code.strip()
     if code:
         sections.append(code)
+    return "\n\n".join(sections) + "\n"
+
+
+def _import_statement_key(node: ast.stmt) -> Optional[Tuple[Any, ...]]:
+    """
+    Returns a canonical whole-statement key for an ``ast.Import`` or ``ast.ImportFrom``.
+    Returns ``None`` for non-import statements.
+    """
+    if isinstance(node, ast.Import):
+        return (
+            "import",
+            tuple(sorted((alias.name, alias.asname) for alias in node.names)),
+        )
+    if isinstance(node, ast.ImportFrom):
+        return (
+            "from",
+            node.level,
+            node.module,
+            tuple(sorted((alias.name, alias.asname) for alias in node.names)),
+        )
+    return None
+
+
+def _is_future_import(node: ast.stmt) -> bool:
+    return isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "__future__"
+
+
+def _statement_shares_line(node: ast.stmt, all_stmts: List[ast.stmt]) -> bool:
+    """True if ``node`` shares its start or end line with another top-level statement."""
+    n_start = node.lineno
+    n_end = node.end_lineno if node.end_lineno is not None else node.lineno
+    for other in all_stmts:
+        if other is node:
+            continue
+        o_start = other.lineno
+        o_end = other.end_lineno if other.end_lineno is not None else other.lineno
+        if not (n_end < o_start or o_end < n_start):
+            return True
+    return False
+
+
+def format_candidate_artifact(candidate: TestCandidate) -> str:
+    """
+    Combines candidate imports and test code into a single Python source artifact
+    without using ``ast.unparse`` (edits by top-level node ``lineno``/``end_lineno``).
+
+    - Rejects empty or whitespace-only ``candidate_code`` with ``StagingValidationError``.
+    - Preserves leading shebang/encoding/comment lines (including ``# GENERATION-NOTE:``)
+      and an optional module docstring above hoisted ``from __future__`` imports.
+    - Deduplicates ``candidate.imports`` entries (among themselves and against imports
+      already in ``candidate_code``) at whole-statement granularity.
+    - Never rewrites body statements except removing hoisted ``from __future__`` lines
+      that occupy their own line range.
+    - If ``ast.parse`` raises ``SyntaxError``, returns the legacy text-join output
+      byte-for-byte.
+    """
+    if not candidate.candidate_code or not candidate.candidate_code.strip():
+        raise StagingValidationError(
+            f"Candidate '{candidate.candidate_id}' cannot be formatted: candidate_code is empty or whitespace."
+        )
+
+    raw_body = candidate.candidate_code.strip()
+    try:
+        tree = ast.parse(raw_body)
+    except SyntaxError:
+        return _legacy_format_candidate_artifact(candidate)
+
+    body_lines = raw_body.splitlines()
+    top_stmts = list(tree.body)
+
+    # Identify optional module docstring.
+    doc_end_line = 0
+    if (
+        top_stmts
+        and isinstance(top_stmts[0], ast.Expr)
+        and isinstance(top_stmts[0].value, ast.Constant)
+        and isinstance(top_stmts[0].value.value, str)
+    ):
+        doc_end_line = top_stmts[0].end_lineno or top_stmts[0].lineno
+
+    # Determine leading header end line (shebang, encoding, leading comments, and docstring).
+    first_non_doc_line = (
+        top_stmts[1].lineno if (doc_end_line and len(top_stmts) > 1) else (top_stmts[0].lineno if not doc_end_line and top_stmts else len(body_lines) + 1)
+    )
+    if doc_end_line:
+        header_end_idx = doc_end_line  # 0-based slice end covering through docstring
+    else:
+        header_end_idx = max(0, first_non_doc_line - 1)
+
+    header_lines = body_lines[:header_end_idx]
+
+    # Collect body import keys and hoisted __future__ lines (own-line range only).
+    seen_future_keys: Set[Tuple[Any, ...]] = set()
+    seen_import_keys: Set[Tuple[Any, ...]] = set()
+    future_lines_out: List[str] = []
+    removed_line_nums: Set[int] = set()
+
+    for stmt in top_stmts:
+        key = _import_statement_key(stmt)
+        if key is None:
+            continue
+        if _is_future_import(stmt):
+            if not _statement_shares_line(stmt, top_stmts):
+                start = stmt.lineno
+                end = stmt.end_lineno if stmt.end_lineno is not None else start
+                if key not in seen_future_keys:
+                    seen_future_keys.add(key)
+                    future_lines_out.append("\n".join(body_lines[start - 1 : end]).strip())
+                for ln in range(start, end + 1):
+                    removed_line_nums.add(ln)
+            else:
+                seen_future_keys.add(key)
+        else:
+            seen_import_keys.add(key)
+
+    # Process candidate.imports: hoist __future__ and deduplicate regular imports whole-statement.
+    extra_import_lines: List[str] = []
+    if candidate.imports:
+        for raw_imp in candidate.imports:
+            imp_text = raw_imp.strip()
+            if not imp_text:
+                continue
+            try:
+                imp_tree = ast.parse(imp_text)
+            except SyntaxError:
+                if imp_text not in extra_import_lines:
+                    extra_import_lines.append(imp_text)
+                continue
+            if len(imp_tree.body) == 1:
+                stmt = imp_tree.body[0]
+                key = _import_statement_key(stmt)
+                if key is not None:
+                    if _is_future_import(stmt):
+                        if key not in seen_future_keys:
+                            seen_future_keys.add(key)
+                            future_lines_out.append(imp_text)
+                        continue
+                    if key in seen_import_keys:
+                        continue
+                    seen_import_keys.add(key)
+                    extra_import_lines.append(imp_text)
+                    continue
+            if imp_text not in extra_import_lines:
+                extra_import_lines.append(imp_text)
+
+    # Keep remaining body lines untouched except removing hoisted __future__ lines.
+    remaining_body_lines: List[str] = []
+    for idx in range(header_end_idx, len(body_lines)):
+        line_no = idx + 1
+        if line_no in removed_line_nums:
+            continue
+        remaining_body_lines.append(body_lines[idx])
+
+    # Trim only blank lines introduced right after header removal.
+    while remaining_body_lines and not remaining_body_lines[0].strip():
+        remaining_body_lines.pop(0)
+    while header_lines and not header_lines[-1].strip():
+        header_lines.pop()
+
+    # If there are no header lines, no hoisted futures, and no extra imports, keep body verbatim.
+    sections: List[str] = []
+    if header_lines:
+        sections.append("\n".join(header_lines))
+    if future_lines_out:
+        sections.append("\n".join(future_lines_out))
+    if extra_import_lines:
+        sections.append("\n".join(extra_import_lines))
+    if remaining_body_lines:
+        sections.append("\n".join(remaining_body_lines))
 
     return "\n\n".join(sections) + "\n"
 
