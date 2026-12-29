@@ -4,7 +4,7 @@ Iteration 1.4 Component Architecture.
 """
 
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from typing import FrozenSet, Optional, Sequence, Tuple
 
 from agentic_test.core.models import TestCandidate, ValidationStatus
 from agentic_test.core.protocols.sandbox import SandboxManager
@@ -13,6 +13,16 @@ from agentic_test.validation.collection import CollectionValidator
 from agentic_test.validation.models import ValidationResult
 from agentic_test.validation.security import SecurityValidator
 from agentic_test.validation.syntax import SyntaxValidator
+
+
+_TERMINAL_PRE_VALIDATION_STATUSES: FrozenSet[ValidationStatus] = frozenset(
+    {
+        ValidationStatus.QUARANTINED,
+        ValidationStatus.REJECTED_SYNTAX,
+        ValidationStatus.REJECTED_SECURITY,
+        ValidationStatus.REJECTED_COLLECTION,
+    }
+)
 
 
 class ValidationPipeline:
@@ -35,14 +45,15 @@ class ValidationPipeline:
         collection_validator: Optional[CollectionValidator] = None,
         sandbox_manager: Optional[SandboxManager] = None,
         source_root: Optional[Path] = None,
+        allow_static_only: bool = False,
     ) -> None:
         if validators is not None:
-            self._validators: List[BaseValidator] = list(validators)
+            self._validators: Tuple[BaseValidator, ...] = tuple(validators)
         else:
-            self._validators = [
+            self._validators = (
                 SyntaxValidator(),
                 SecurityValidator(),
-            ]
+            )
 
         if collection_validator is not None:
             self._collection_validator: Optional[CollectionValidator] = collection_validator
@@ -54,8 +65,10 @@ class ValidationPipeline:
         else:
             self._collection_validator = None
 
+        self._allow_static_only = allow_static_only
+
     @property
-    def validators(self) -> List[BaseValidator]:
+    def validators(self) -> Tuple[BaseValidator, ...]:
         return self._validators
 
     @property
@@ -74,7 +87,12 @@ class ValidationPipeline:
         instantiation to prevent validation bypass (such as from model_copy).
         Preserves all candidate fields, identity, retry_count, and quarantine_reason.
         """
-        effective_reason = quarantine_reason if quarantine_reason is not None else candidate.quarantine_reason
+        if status == ValidationStatus.PASSED:
+            effective_reason: Optional[str] = None
+        elif quarantine_reason is not None:
+            effective_reason = quarantine_reason
+        else:
+            effective_reason = candidate.quarantine_reason
         return TestCandidate(
             **{
                 **candidate.__dict__,
@@ -90,16 +108,34 @@ class ValidationPipeline:
         Runs candidate through configured validation gates sequentially.
         Short-circuits upon first gate failure.
         """
-        # If candidate was already quarantined during generation, do not validate
-        if candidate.validation_status == ValidationStatus.QUARANTINED:
-            quarantine_result = ValidationResult(
+        # If candidate was already quarantined or rejected, do not re-evaluate
+        if candidate.validation_status in _TERMINAL_PRE_VALIDATION_STATUSES:
+            terminal_result = ValidationResult(
                 candidate_id=candidate.candidate_id,
-                status=ValidationStatus.QUARANTINED,
+                status=candidate.validation_status,
                 gate="PRE_VALIDATION",
                 passed=False,
-                error_message=candidate.quarantine_reason or "Candidate quarantined prior to validation",
+                error_message=(
+                    candidate.quarantine_reason
+                    or f"Candidate already in terminal status {candidate.validation_status.value}"
+                ),
             )
-            return candidate, quarantine_result
+            return candidate, terminal_result
+
+        if not self._validators:
+            msg = "Static validators must be configured before validating or dispatching to Gate 3."
+            blocked_result = ValidationResult(
+                candidate_id=candidate.candidate_id,
+                status=ValidationStatus.QUARANTINED,
+                gate="STATIC_PIPELINE",
+                passed=False,
+                error_message=msg,
+                diagnostics=(msg,),
+            )
+            updated_candidate = self._reconstruct_candidate(
+                candidate, ValidationStatus.QUARANTINED, quarantine_reason=msg
+            )
+            return updated_candidate, blocked_result
 
         for validator in self._validators:
             result = validator.validate(candidate)
@@ -130,6 +166,21 @@ class ValidationPipeline:
             return updated_candidate, coll_result
 
         # All static gates passed (when no collection validator configured)
+        if not self._allow_static_only:
+            msg = "Gate 3 collection validator not configured; static-only validation is not allowed"
+            quarantined_result = ValidationResult(
+                candidate_id=candidate.candidate_id,
+                status=ValidationStatus.QUARANTINED,
+                gate="COLLECTION",
+                passed=False,
+                error_message=msg,
+                diagnostics=(msg,),
+            )
+            updated_candidate = self._reconstruct_candidate(
+                candidate, ValidationStatus.QUARANTINED, quarantine_reason=msg
+            )
+            return updated_candidate, quarantined_result
+
         passed_result = ValidationResult(
             candidate_id=candidate.candidate_id,
             status=ValidationStatus.PASSED,
@@ -142,8 +193,8 @@ class ValidationPipeline:
 
     def validate_candidates(
         self, candidates: Sequence[TestCandidate]
-    ) -> List[Tuple[TestCandidate, ValidationResult]]:
+    ) -> Tuple[Tuple[TestCandidate, ValidationResult], ...]:
         """
         Validates a sequence of test candidates.
         """
-        return [self.validate_candidate(candidate) for candidate in candidates]
+        return tuple(self.validate_candidate(candidate) for candidate in candidates)

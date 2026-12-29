@@ -284,7 +284,7 @@ def test_validation_pipeline_fails_at_gate_2_security() -> None:
 
 def test_validation_pipeline_all_gates_pass() -> None:
     """Pipeline passes safe candidate through both gates to ValidationStatus.PASSED."""
-    pipeline = ValidationPipeline()
+    pipeline = ValidationPipeline(allow_static_only=True)
     cand = _make_candidate(
         code="def test_clean():\n    assert 2 + 2 == 4\n",
         imports=("import pytest",),
@@ -414,7 +414,7 @@ def test_validation_pipeline_path_static_passed() -> None:
     Path 4: Clean candidate transitions to PASSED for static screening only via validated reconstruction.
     Preserves all fields, identity, retry count, created_at, with quarantine_reason remaining None.
     """
-    pipeline = ValidationPipeline()
+    pipeline = ValidationPipeline(allow_static_only=True)
     cand = _make_candidate(
         code="def test_add():\n    assert 1 + 1 == 2\n",
         imports=("import pytest",),

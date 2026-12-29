@@ -540,7 +540,7 @@ def test_benchmark_dynamic_generation_pipeline(tmp_path: Path) -> None:
             db_path=db_path,
             repo_path=repo_path,
             offline=offline,
-            validation_pipeline=ValidationPipeline(),
+            validation_pipeline=ValidationPipeline(allow_static_only=True),
             execution_service=ExecutionService(
                 sandbox_manager=mock_sandbox,
                 source_root=repo_path or Path("."),
