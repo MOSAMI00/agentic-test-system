@@ -85,6 +85,13 @@ class DiagnosisService:
         :param diff_content: Optional unified diff patch string.
         :return: Fully populated, immutable FailureDiagnosis entity.
         """
+        # Step 0 (DI-03): Fail closed on passing execution evidence (zero Engine 1/2 calls)
+        if evidence.exit_code == 0 and not evidence.timed_out:
+            raise ValueError(
+                "DiagnosisService.diagnose() requires failing or timed-out execution evidence; "
+                "got passing run (exit_code=0, timed_out=False)."
+            )
+
         # Step 1: Evaluate deterministic rules (Engine 1)
         rule_result = self._rule_classifier.classify(evidence)
 

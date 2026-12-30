@@ -139,7 +139,7 @@ def test_classify_module_not_found_error_in_stderr() -> None:
     classifier = DeterministicRuleClassifier()
     evidence = _make_evidence(
         exit_code=2,
-        stderr="ModuleNotFoundError: No module named 'non_existent_dep'",
+        stderr="src/app.py:1: in <module>\nModuleNotFoundError: No module named 'non_existent_dep'",
     )
     result = classifier.classify(evidence)
 
@@ -154,7 +154,7 @@ def test_classify_module_not_found_error_in_stdout() -> None:
     classifier = DeterministicRuleClassifier()
     evidence = _make_evidence(
         exit_code=1,
-        stdout="E   ModuleNotFoundError: No module named 'numpy'",
+        stdout="src/app.py:1: in <module>\nE   ModuleNotFoundError: No module named 'numpy'",
     )
     result = classifier.classify(evidence)
 
@@ -164,7 +164,7 @@ def test_classify_module_not_found_error_in_stdout() -> None:
 
 
 def test_classify_import_error_in_traceback() -> None:
-    """Verifies ImportError in traceback field triggers CONFIGURATION_ERROR."""
+    """Verifies frame-less ImportError in traceback defers to Engine 2 (OD-DI-02 = A)."""
     classifier = DeterministicRuleClassifier()
     evidence = _make_evidence(
         exit_code=1,
@@ -172,9 +172,7 @@ def test_classify_import_error_in_traceback() -> None:
     )
     result = classifier.classify(evidence)
 
-    assert result is not None
-    assert result.category == FailureCategory.CONFIGURATION_ERROR
-    assert result.confidence == 1.0
+    assert result is None
 
 
 # =============================================================================
@@ -187,7 +185,6 @@ def test_classify_import_error_in_traceback() -> None:
         "ERROR collecting tests/test_candidate.py",
         "Interrupted: 1 error during collection",
         "collected 0 items / 1 error",
-        "PytestCollectionWarning: cannot collect test class 'TestHelper'",
         "collection failure while importing test module",
         "failed on collection of tests",
     ],
@@ -428,7 +425,7 @@ def test_precedence_import_over_collection_error() -> None:
     classifier = DeterministicRuleClassifier()
     evidence = _make_evidence(
         exit_code=2,
-        stdout="ERROR collecting tests/test_foo.py\nModuleNotFoundError: No module named 'missing_pkg'",
+        stdout="ERROR collecting tests/test_foo.py\nsrc/app.py:1: in <module>\nModuleNotFoundError: No module named 'missing_pkg'",
     )
     result = classifier.classify(evidence)
 
@@ -479,7 +476,7 @@ def test_no_subprocess_or_external_calls_during_classification() -> None:
     classifier = DeterministicRuleClassifier()
     evidence = _make_evidence(
         exit_code=1,
-        stderr="ModuleNotFoundError: No module named 'external'",
+        stderr="src/app.py:1: in <module>\nModuleNotFoundError: No module named 'external'",
     )
 
     with patch("subprocess.run") as mock_sub_run, \
@@ -845,7 +842,7 @@ def test_service_deterministic_import_error_bypasses_cognitive() -> None:
 
     evidence = _make_evidence(
         exit_code=2,
-        stderr="ModuleNotFoundError: No module named 'target_pkg'",
+        stderr="src/app.py:1: in <module>\nModuleNotFoundError: No module named 'target_pkg'",
     )
     diagnosis = service.diagnose(evidence)
 
