@@ -39,90 +39,12 @@ SYSTEM_INSTRUCTION: str = (
     "Output must conform strictly to the required structured schema."
 )
 
-# Secret redaction rules (linear-time, non-backtracking, LHS-preserving)
-_PEM_BEGIN_PREFIX = "-----BEGIN "
-_PEM_BEGIN_SUFFIX = "PRIVATE KEY-----"
-_PEM_END_PREFIX = "-----END "
-_PEM_END_SUFFIX = "PRIVATE KEY-----"
-
-
-def _mask_pem_blocks(text: str) -> str:
-    """Single-pass O(n) PEM private key block redactor; masks unterminated BEGIN to EOF."""
-    if _PEM_BEGIN_PREFIX not in text:
-        return text
-    out: List[str] = []
-    pos = 0
-    n = len(text)
-    while pos < n:
-        b_start = text.find(_PEM_BEGIN_PREFIX, pos)
-        if b_start == -1:
-            out.append(text[pos:])
-            break
-        b_end = text.find(_PEM_BEGIN_SUFFIX, b_start + len(_PEM_BEGIN_PREFIX))
-        if b_end == -1:
-            out.append(text[pos:])
-            break
-        # Validate header contains only uppercase ASCII, digits, or spaces
-        header_mid = text[b_start + len(_PEM_BEGIN_PREFIX) : b_end]
-        if not all(ch.isdigit() or ch == " " or ("A" <= ch <= "Z") for ch in header_mid):
-            out.append(text[pos : b_start + len(_PEM_BEGIN_PREFIX)])
-            pos = b_start + len(_PEM_BEGIN_PREFIX)
-            continue
-        out.append(text[pos:b_start])
-        out.append("[REDACTED_SECRET]")
-        after_header = b_end + len(_PEM_BEGIN_SUFFIX)
-        e_start = text.find(_PEM_END_PREFIX, after_header)
-        if e_start == -1:
-            # Unterminated PEM block: mask from BEGIN to end of input and stop.
-            pos = n
-            break
-        e_end = text.find(_PEM_END_SUFFIX, e_start + len(_PEM_END_PREFIX))
-        if e_end == -1:
-            pos = n
-            break
-        end_mid = text[e_start + len(_PEM_END_PREFIX) : e_end]
-        if not all(ch.isdigit() or ch == " " or ("A" <= ch <= "Z") for ch in end_mid):
-            pos = n
-            break
-        pos = e_end + len(_PEM_END_SUFFIX)
-    return "".join(out)
-
-
-_SECRET_RULES: List[Tuple[re.Pattern[str], str]] = [
-    (
-        re.compile(r"\b([a-zA-Z][a-zA-Z0-9+.\-]{0,15}://[^:/\s@]{1,256}:)([^@/\s]{1,256})(@)"),
-        r"\1[REDACTED_SECRET]\3",
-    ),  # Credentialed URL (password/token only; bounded, excludes /, @, whitespace)
-    (re.compile(r"\b(?:AKIA|ASIA|AROA|AIDA)[0-9A-Z]{16}\b"), "[REDACTED_SECRET]"),  # AWS key ID
-    (re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b"), "[REDACTED_SECRET]"),  # Google API key
-    (re.compile(r"\bgithub_pat_[0-9A-Za-z_]{20,}\b"), "[REDACTED_SECRET]"),  # Modern GitHub PAT
-    (re.compile(r"\bgh[pousr]_[0-9A-Za-z]{36,}\b"), "[REDACTED_SECRET]"),  # Classic GitHub token
-    (re.compile(r"\bsk-ant-[0-9A-Za-z_\-]{10,}\b"), "[REDACTED_SECRET]"),  # Anthropic API key
-    (re.compile(r"\bsk-or-v1-[0-9A-Za-z_\-]{10,}\b"), "[REDACTED_SECRET]"),  # OpenRouter API key
-    (re.compile(r"\bsk-[0-9A-Za-z_\-]{20,}\b"), "[REDACTED_SECRET]"),  # OpenAI / sk- key
-    (re.compile(r"\bxox[baprs]-[0-9A-Za-z\-]{10,}\b"), "[REDACTED_SECRET]"),  # Slack token
-    (re.compile(r"(?i)\bbearer\s+[0-9A-Za-z_\-\.]{20,}"), "[REDACTED_SECRET]"),  # Bearer token
-    (
-        re.compile(
-            r"""(?i)((?:['"]?(?:api[_-]?key|secret|password|access[_-]?token|auth[_-]?token)['"]?)\s*[:=]\s*['"])([^'"\n]{8,})(['"])"""
-        ),
-        r"\1[REDACTED_SECRET]\3",
-    ),  # Assignment / dict-key secret (preserves LHS)
-]
-
-# Backward-compatible pattern list view
-SECRET_PATTERNS: List[re.Pattern[str]] = [pattern for pattern, _ in _SECRET_RULES]
-
-
-def mask_secrets(text: str) -> str:
-    """
-    Sanitizes string by replacing detected secret values with [REDACTED_SECRET]
-    while preserving assignment targets and non-secret URL components.
-    """
-    sanitized = _mask_pem_blocks(text)
-    for pattern, replacement in _SECRET_RULES:
-        sanitized = pattern.sub(replacement, sanitized)
-    return sanitized
+from agentic_test.core.redaction import (
+    SECRET_PATTERNS as SECRET_PATTERNS,
+    _SECRET_RULES as _SECRET_RULES,
+    _mask_pem_blocks as _mask_pem_blocks,
+    mask_secrets as mask_secrets,
+)
 
 
 class GenerationContext(BaseModel):

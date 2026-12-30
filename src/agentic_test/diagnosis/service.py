@@ -11,6 +11,7 @@ import uuid
 
 from agentic_test.core.models import (
     ContractChange,
+    DiffHunk,
     ExecutionEvidence,
     FailureCategory,
     FailureDiagnosis,
@@ -64,6 +65,7 @@ class DiagnosisService:
         candidate_code: Optional[str] = None,
         target_symbol: Optional[Union[str, SymbolContract]] = None,
         target_source: Optional[str] = None,
+        diff_hunk: Optional[DiffHunk] = None,
         diff_content: Optional[str] = None,
         contract_changes: Sequence[ContractChange] = (),
     ) -> FailureDiagnosis:
@@ -106,7 +108,7 @@ class DiagnosisService:
                 is_application_bug=False,
             )
 
-        # Step 2: Adapt string context to entity contracts if needed for Engine 2
+        # Step 2: Preserve SymbolContract and pass target_source separately (DI-04)
         resolved_symbol_contract: Optional[SymbolContract] = None
         if isinstance(target_symbol, SymbolContract):
             resolved_symbol_contract = target_symbol
@@ -116,15 +118,7 @@ class DiagnosisService:
                 symbol_type=SymbolType.FUNCTION,
                 file_path=Path("unknown"),
                 line_range=(0, 0),
-                signature=target_source or f"def {target_symbol}(): ...",
-            )
-        elif target_source is not None:
-            resolved_symbol_contract = SymbolContract(
-                qualified_name="target",
-                symbol_type=SymbolType.FUNCTION,
-                file_path=Path("unknown"),
-                line_range=(0, 0),
-                signature=target_source,
+                signature=f"def {target_symbol}(): ...",
             )
 
         # Step 3: Invoke cognitive LLM triage (Engine 2) exactly once
@@ -133,6 +127,8 @@ class DiagnosisService:
             candidate=candidate,
             candidate_code=candidate_code,
             target_symbol=resolved_symbol_contract,
+            target_source=target_source,
+            diff_hunk=diff_hunk,
             diff_content=diff_content,
             contract_changes=contract_changes,
         )

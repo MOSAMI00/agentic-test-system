@@ -176,6 +176,29 @@ def execute_sandbox_node(
     )
 
 
+def _read_symbol_source(
+    repo_path: Path,
+    symbol: Optional[Union[str, SymbolContract]],
+) -> Optional[str]:
+    """Best-effort confined read of a symbol's source lines for Engine-2 diagnosis."""
+    if not isinstance(symbol, SymbolContract):
+        return None
+    from agentic_test.core.paths import is_safe_repo_file, read_python_source
+
+    if not is_safe_repo_file(repo_path, symbol.file_path):
+        return None
+    try:
+        full = read_python_source(repo_path / symbol.file_path)
+    except (OSError, ValueError):
+        return None
+    start, end = symbol.line_range
+    lines = full.splitlines()
+    if start >= 1 and end >= start:
+        sliced = lines[start - 1 : end]
+        return "\n".join(sliced) if sliced else None
+    return full
+
+
 def diagnose_failure_node(
     state: WorkflowState,
     diagnosis_service: DiagnosisService,
@@ -216,6 +239,7 @@ def diagnose_failure_node(
             candidate=None,
             candidate_code=None,
             target_symbol=baseline_sym,
+            target_source=_read_symbol_source(state.repo_path, baseline_sym),
             diff_content=baseline_diff,
             contract_changes=snapshot_contract_changes,
         )
@@ -259,6 +283,7 @@ def diagnose_failure_node(
                 candidate=cand,
                 candidate_code=cand_code,
                 target_symbol=resolved_symbol,
+                target_source=_read_symbol_source(state.repo_path, resolved_symbol),
                 diff_content=candidate_diff,
                 contract_changes=candidate_contract_changes,
             )
