@@ -17,9 +17,10 @@ from agentic_test.core.models import (
     SymbolContract,
     TestCandidate,
 )
-from agentic_test.core.protocols.llm import LLMService
-from agentic_test.generation.exceptions import (
+from agentic_test.core.protocols.llm import (
     LLMCommunicationError,
+    LLMRunAbortError,
+    LLMService,
     SchemaValidationError,
 )
 
@@ -170,6 +171,8 @@ class CognitiveLLMClassifier:
                 response_schema=DiagnosisResponseSchema,
                 temperature=0.0,
             )
+        except LLMRunAbortError:
+            raise
         except (LLMCommunicationError, TimeoutError) as err:
             return DiagnosisResponseSchema(
                 category=FailureCategory.LLM_FAILURE,

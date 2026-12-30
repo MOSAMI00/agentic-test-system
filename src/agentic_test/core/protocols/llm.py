@@ -9,6 +9,30 @@ from pydantic import BaseModel
 T = TypeVar("T", bound=BaseModel)
 
 
+class LLMCommunicationError(Exception):
+    """Raised when communication with an LLM service fails or times out."""
+
+
+class LLMRunAbortError(LLMCommunicationError):
+    """Run-wide terminal failure (auth, privacy, missing key, budget) — abort run."""
+
+
+class LLMRefusalError(LLMCommunicationError):
+    """Per-symbol terminal refusal from the model — quarantine symbol without repair."""
+
+
+class LLMTransportError(LLMCommunicationError):
+    """Per-symbol transport failure after exhausting bounded retries — quarantine without repair."""
+
+
+class LLMNonRetryableRequestError(LLMCommunicationError):
+    """Deterministic client/request error (4xx excluding 429) — do not retry."""
+
+
+class SchemaValidationError(Exception):
+    """Raised when LLM output violates the required structured schema or is unparseable."""
+
+
 @runtime_checkable
 class LLMService(Protocol):
     """
