@@ -66,12 +66,35 @@ _SECRET_RULES: List[Tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bsk-or-v1-[0-9A-Za-z_\-]{10,}\b"), "[REDACTED_SECRET]"),
     (re.compile(r"\bsk-[0-9A-Za-z_\-]{20,}\b"), "[REDACTED_SECRET]"),
     (re.compile(r"\bxox[baprs]-[0-9A-Za-z\-]{10,}\b"), "[REDACTED_SECRET]"),
+    (re.compile(r"\b[sr]k_live_[0-9A-Za-z]{16,}\b"), "[REDACTED_SECRET]"),
+    (re.compile(r"\bnpm_[0-9A-Za-z]{20,}\b"), "[REDACTED_SECRET]"),
+    (re.compile(r"\bpypi-[0-9A-Za-z_\-]{20,}\b"), "[REDACTED_SECRET]"),
+    (re.compile(r"\bhf_[0-9A-Za-z]{20,}\b"), "[REDACTED_SECRET]"),
+    (re.compile(r"\bSK[0-9a-fA-F]{32}\b"), "[REDACTED_SECRET]"),
+    (
+        re.compile(r"\beyJ[0-9A-Za-z_\-]{8,}\.eyJ[0-9A-Za-z_\-]{8,}\.[0-9A-Za-z_\-]{8,}\b"),
+        "[REDACTED_SECRET]",
+    ),
+    (
+        re.compile(r"(?i)(authorization\s*[:=]\s*(?:basic|token)\s+)([0-9A-Za-z_\-\.=+/]{8,})"),
+        r"\1[REDACTED_SECRET]",
+    ),
     (re.compile(r"(?i)\bbearer\s+[0-9A-Za-z_\-\.]{20,}"), "[REDACTED_SECRET]"),
     (
+        re.compile(r"(?i)(accountkey\s*=\s*)([0-9A-Za-z+/=]{16,})"),
+        r"\1[REDACTED_SECRET]",
+    ),
+    (
         re.compile(
-            r"""(?i)((?:['"]?(?:api[_-]?key|secret|password|access[_-]?token|auth[_-]?token)['"]?)\s*[:=]\s*['"])([^'"\n]{8,})(['"])"""
+            r"""(?i)((?:['"]?(?:api[_-]?key|client[_-]?secret|secret|password|access[_-]?token|auth[_-]?token|token)['"]?)\s*[:=]\s*['"])([^'"\n]{8,})(['"])"""
         ),
         r"\1[REDACTED_SECRET]\3",
+    ),
+    (
+        re.compile(
+            r"""(?im)((?:^|[\s;])(?:export\s+)?(?:api[_-]?key|client[_-]?secret|secret|password|access[_-]?token|auth[_-]?token|token)\s*=\s*)([^\s'"\n;,]{8,})"""
+        ),
+        r"\1[REDACTED_SECRET]",
     ),
 ]
 
