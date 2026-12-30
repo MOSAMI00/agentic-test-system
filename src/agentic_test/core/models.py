@@ -5,10 +5,11 @@ Adheres strictly to Stage 2 Section 4.3.3 and the Human-Approved Option A decisi
 
 from datetime import datetime, timezone
 from enum import Enum
+import math
 from pathlib import Path
 from typing import List, Literal, Optional, Tuple
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class RepositoryValidationError(Exception):
@@ -328,4 +329,31 @@ class FailureDiagnosis(BaseModel):
     explanation: str
     is_application_bug: bool = False
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+    @field_validator("diagnosis_id", "evidence_id")
+    @classmethod
+    def _reject_blank_ids(cls, value: str) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("Identifier must be a non-blank string.")
+        return value
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _validate_confidence(cls, value: object) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("confidence must be a finite float in [0.0, 1.0], not bool.")
+        numeric = float(value)
+        if not math.isfinite(numeric) or numeric < 0.0 or numeric > 1.0:
+            raise ValueError("confidence must be a finite float in [0.0, 1.0].")
+        return numeric
+
+    @model_validator(mode="after")
+    def _validate_application_bug_flag(self) -> "FailureDiagnosis":
+        expected = self.canonical_category == FailureCategory.APPLICATION_BUG
+        if self.is_application_bug != expected:
+            raise ValueError(
+                f"is_application_bug ({self.is_application_bug}) disagrees with "
+                f"canonical_category ({self.canonical_category.value})."
+            )
+        return self
 

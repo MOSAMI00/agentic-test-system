@@ -24,6 +24,12 @@ from agentic_test.core.protocols.llm import LLMService
 from agentic_test.diagnosis.llm_classifier import CognitiveLLMClassifier
 from agentic_test.diagnosis.rules import DeterministicRuleClassifier
 
+LOW_CONFIDENCE_THRESHOLD: float = 0.70
+_SPECULATIVE_CATEGORIES = (
+    FailureCategory.TEST_OUTDATED,
+    FailureCategory.INVALID_GENERATED_TEST,
+)
+
 
 class DiagnosisService:
     """
@@ -133,14 +139,31 @@ class DiagnosisService:
             contract_changes=contract_changes,
         )
 
-        is_bug = cognitive_result.category == FailureCategory.APPLICATION_BUG
+        category = cognitive_result.category
+        confidence = cognitive_result.confidence
+        explanation = cognitive_result.explanation
+
+        # OD-DI-04 Option A (DI-12): keep APPLICATION_BUG at any confidence;
+        # downgrade speculative Engine-2 categories below LOW_CONFIDENCE_THRESHOLD to UNKNOWN.
+        if (
+            category in _SPECULATIVE_CATEGORIES
+            and confidence < LOW_CONFIDENCE_THRESHOLD
+        ):
+            original_category = category
+            category = FailureCategory.UNKNOWN
+            explanation = (
+                f"{explanation} [Downgraded from {original_category.value} to UNKNOWN: "
+                f"confidence {confidence:.2f} < {LOW_CONFIDENCE_THRESHOLD:.2f}]"
+            )
+
+        is_bug = category == FailureCategory.APPLICATION_BUG
 
         return FailureDiagnosis(
             diagnosis_id=str(uuid.uuid4()),
             evidence_id=evidence.evidence_id,
-            canonical_category=cognitive_result.category,
-            confidence=cognitive_result.confidence,
+            canonical_category=category,
+            confidence=confidence,
             triage_engine=TriageEngine.COGNITIVE_LLM,
-            explanation=cognitive_result.explanation,
+            explanation=explanation,
             is_application_bug=is_bug,
         )
