@@ -169,3 +169,27 @@ def test_di14_end_to_end_classify_1mb_dotted_timeout_guard() -> None:
             "(likely catastrophic regex backtracking)."
         )
     assert res.returncode == 0, f"Subprocess failed: {res.stderr}"
+
+
+def test_cl01_mask_secrets_1mb_benign_fast_prefilter() -> None:
+    """CL-01 (row 22a): benign 1 MiB input must finish well under 100 ms via trigger prefilter."""
+    from agentic_test.core.redaction import mask_secrets
+
+    single_1mb = "def foo(x): return x + 1; " * (1_048_576 // 26)
+    multi_1mb = "tests/test_sample.py:10: in test_ok\n    assert 1 == 1\n" * (1_048_576 // 54)
+
+    timings_single = []
+    timings_multi = []
+    for _ in range(3):
+        t0 = time.perf_counter()
+        out1 = mask_secrets(single_1mb)
+        timings_single.append((time.perf_counter() - t0) * 1000.0)
+        assert out1 == single_1mb
+
+        t0 = time.perf_counter()
+        out2 = mask_secrets(multi_1mb)
+        timings_multi.append((time.perf_counter() - t0) * 1000.0)
+        assert out2 == multi_1mb
+
+    assert sorted(timings_single)[1] < 100.0
+    assert sorted(timings_multi)[1] < 100.0

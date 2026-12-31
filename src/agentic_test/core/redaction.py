@@ -98,6 +98,29 @@ _SECRET_RULES: List[Tuple[re.Pattern[str], str]] = [
     ),
 ]
 
+_RULE_TRIGGERS: Tuple[Tuple[Tuple[str, ...], bool], ...] = (
+    (("://",), False),
+    (("AKIA", "ASIA", "AROA", "AIDA"), False),
+    (("AIza",), False),
+    (("github_pat_",), False),
+    (("ghp_", "gho_", "ghu_", "ghs_", "ghr_"), False),
+    (("sk-ant-",), False),
+    (("sk-or-v1-",), False),
+    (("sk-",), False),
+    (("xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-"), False),
+    (("sk_live_", "rk_live_"), False),
+    (("npm_",), False),
+    (("pypi-",), False),
+    (("hf_",), False),
+    (("SK",), False),
+    (("eyJ",), False),
+    (("authorization",), True),
+    (("bearer",), True),
+    (("accountkey",), True),
+    (("key", "secret", "password", "token"), True),
+    (("key", "secret", "password", "token"), True),
+)
+
 SECRET_PATTERNS: List[re.Pattern[str]] = [pattern for pattern, _ in _SECRET_RULES]
 
 
@@ -107,6 +130,19 @@ def mask_secrets(text: str) -> str:
     while preserving assignment targets and non-secret URL components.
     """
     sanitized = _mask_pem_blocks(text)
-    for pattern, replacement in _SECRET_RULES:
-        sanitized = pattern.sub(replacement, sanitized)
+    lowered: str | None = None
+    for (pattern, replacement), (triggers, case_insensitive) in zip(_SECRET_RULES, _RULE_TRIGGERS):
+        if case_insensitive:
+            if lowered is None:
+                lowered = sanitized.lower()
+            if not any(t in lowered for t in triggers):
+                continue
+        else:
+            if not any(t in sanitized for t in triggers):
+                continue
+        updated = pattern.sub(replacement, sanitized)
+        if updated != sanitized:
+            sanitized = updated
+            if case_insensitive:
+                lowered = sanitized.lower()
     return sanitized
