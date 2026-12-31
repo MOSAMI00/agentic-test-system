@@ -1076,7 +1076,7 @@ class ExecutionService:
                 return True
             return False
 
-        def _copy_dir(src_dir: Path, dst_dir: Path, at_root: bool) -> None:
+        def _copy_dir(src_dir: Path, dst_dir: Path, at_root: bool, in_root_git: bool = False) -> None:
             dst_dir.mkdir(parents=True, exist_ok=True)
             with os.scandir(src_dir) as it:
                 for entry in it:
@@ -1090,9 +1090,10 @@ class ExecutionService:
                     if is_sym:
                         os.symlink(os.readlink(src_p), dst_p)
                     elif is_dir:
-                        _copy_dir(src_p, dst_p, at_root=False)
+                        child_in_root_git = in_root_git or (at_root and _norm(name) == ".git")
+                        _copy_dir(src_p, dst_p, at_root=False, in_root_git=child_in_root_git)
                     else:
-                        if os.lstat(src_p).st_nlink > 1:
+                        if not in_root_git and os.lstat(src_p).st_nlink > 1:
                             continue
                         shutil.copyfile(src_p, dst_p)
 

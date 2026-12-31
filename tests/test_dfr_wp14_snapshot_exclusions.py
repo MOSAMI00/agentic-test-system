@@ -263,3 +263,64 @@ def test_dfr_wp14_excludes_hard_linked_files(tmp_path: Path) -> None:
     assert "normal_b.py" not in found
     assert "ordinary.py" in found
     assert ".env.example" in found
+
+
+def test_dfr_wp14_exempts_root_git_hard_links_not_nested_git(tmp_path: Path) -> None:
+    """OD-DFR-EXCL3b: root .git/ is exempt from st_nlink > 1; nested .git/ is not."""
+    repo = tmp_path / "repo"
+    (repo / ".git" / "objects" / "ab").mkdir(parents=True)
+    (repo / "pkg" / ".git" / "objects" / "cd").mkdir(parents=True)
+    (repo / "tests").mkdir(parents=True)
+    (repo / "tests" / "test_a.py").write_text("def test_a(): assert True\n", encoding="utf-8")
+
+    root_obj = repo / ".git" / "objects" / "ab" / "cdef01"
+    root_obj.write_bytes(b"git-obj-root")
+    nested_obj = repo / "pkg" / ".git" / "objects" / "cd" / "ef02"
+    nested_obj.write_bytes(b"git-obj-nested")
+    outside = tmp_path / "outside_link_target"
+    outside.write_bytes(b"outside")
+    try:
+        os.link(root_obj, repo / ".git" / "objects" / "ab" / "cdef01_link")
+        os.link(nested_obj, repo / "pkg" / ".git" / "objects" / "cd" / "ef02_link")
+    except OSError as exc:
+        pytest.skip(f"Platform cannot create hard links: {exc}")
+
+    sb = _SnapshotInspector()
+    svc = ExecutionService(sandbox_manager=sb, source_root=repo)
+    plan, cands = _plan_and_cand()
+    svc.execute(plan, cands)
+
+    found = set(sb.entries[0])
+    assert ".git/objects/ab/cdef01" in found
+    assert ".git/objects/ab/cdef01_link" in found
+    assert "pkg/.git/objects/cd/ef02" not in found
+    assert "pkg/.git/objects/cd/ef02_link" not in found
+
+
+def test_dfr_wp14_snapshot_preserves_hard_linked_git_repo(tmp_path: Path) -> None:
+    """OD-DFR-EXCL3b integration test: hard-linked git repo snapshot keeps HEAD usable."""
+    import shutil
+    import subprocess
+
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    subprocess.run(["git", "init", str(origin)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(origin), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(origin), "config", "user.name", "Test"], check=True)
+    (origin / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(origin), "add", "app.py"], check=True)
+    subprocess.run(["git", "-C", str(origin), "commit", "-m", "init"], check=True, capture_output=True)
+
+    cloned = tmp_path / "cloned"
+    r = subprocess.run(["git", "clone", "--local", str(origin), str(cloned)], capture_output=True, text=True)
+    if r.returncode != 0:
+        pytest.skip(f"git clone --local unavailable: {r.stderr.strip()}")
+
+    svc = ExecutionService.__new__(ExecutionService)
+    svc._source_root = cloned
+    snap = svc._create_filtered_source_snapshot()
+    try:
+        chk = subprocess.run(["git", "-C", str(snap), "cat-file", "-e", "HEAD^{commit}"], capture_output=True, text=True)
+        assert chk.returncode == 0, f"HEAD commit unreadable in snapshot: {chk.stderr}"
+    finally:
+        shutil.rmtree(snap, ignore_errors=True)
