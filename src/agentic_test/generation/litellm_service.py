@@ -3,6 +3,7 @@ LiteLLM adapter service implementing LLMService protocol for cognitive synthesis
 Stage 3 Section 4.4.2.3 Listing 4.3 and Iteration 1.4 Component Architecture.
 """
 
+from collections.abc import Mapping
 import json
 import math
 import os
@@ -115,9 +116,9 @@ def _retry_after_delay(err: BaseException, fallback: float) -> float:
     """Honors numeric Retry-After header when present, capped at BACKOFF_CAP_SECONDS."""
     response = getattr(err, "response", None)
     headers = getattr(response, "headers", None) if response is not None else None
-    if not isinstance(headers, dict):
+    if not isinstance(headers, Mapping):
         headers = getattr(err, "headers", None)
-    if isinstance(headers, dict):
+    if isinstance(headers, Mapping):
         for k, v in headers.items():
             if str(k).lower() == "retry-after":
                 try:
