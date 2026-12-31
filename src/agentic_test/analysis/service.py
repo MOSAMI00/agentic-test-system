@@ -500,6 +500,7 @@ class AnalysisService:
                         extra_targets.update(
                             self._resolve_conftest_relative_imports(cf_norm, cf_tree)
                         )
+                        extra_targets.update(self._extract_pytest_plugins(cf_tree))
                     combined_targets = set(cf_entry.imported_targets) | extra_targets
                     if not combined_targets:
                         continue
@@ -568,6 +569,28 @@ class AnalysisService:
                 if alias.name != "*":
                     resolved.add(f"{mod_target}.{alias.name}")
         return resolved
+
+    @staticmethod
+    def _extract_pytest_plugins(tree: ast.Module) -> Set[str]:
+        """Extracts only top-level string-literal pytest_plugins list/tuple/str entries (row 16j)."""
+        plugins: Set[str] = set()
+        for stmt in tree.body:
+            value: Optional[ast.expr] = None
+            if isinstance(stmt, ast.Assign):
+                if any(isinstance(t, ast.Name) and t.id == "pytest_plugins" for t in stmt.targets):
+                    value = stmt.value
+            elif isinstance(stmt, ast.AnnAssign):
+                if isinstance(stmt.target, ast.Name) and stmt.target.id == "pytest_plugins":
+                    value = stmt.value
+            if value is None:
+                continue
+            if isinstance(value, ast.Constant) and isinstance(value.value, str) and value.value:
+                plugins.add(value.value)
+            elif isinstance(value, (ast.List, ast.Tuple)):
+                for elt in value.elts:
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str) and elt.value:
+                        plugins.add(elt.value)
+        return plugins
 
     @staticmethod
     def _split_decorators_and_header(signature: str) -> tuple[list[str], str]:
