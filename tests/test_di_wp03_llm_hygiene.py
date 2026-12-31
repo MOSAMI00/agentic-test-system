@@ -258,3 +258,15 @@ def test_di_wp03_workflow_wires_target_source_and_imports(tmp_path: Path) -> Non
     prompt = mock_llm.calls[0]["prompt"]
     assert "return a + b + 99  # wired" in prompt
     assert "from src.calc import add" in prompt
+
+
+def test_redacts_prefixed_underscore_tokens() -> None:
+    """Row 21: secret tokens attached after '_' must still be redacted without matching normal words."""
+    from agentic_test.core.redaction import mask_secrets
+
+    assert mask_secrets("dep_sk-live-1234567890abcdef1234567890") == "dep_[REDACTED_SECRET]"
+    assert mask_secrets("tok_ghp_" + "a" * 36) == "tok_[REDACTED_SECRET]"
+    assert mask_secrets("env_sk_live_" + "a" * 24) == "env_[REDACTED_SECRET]"
+    assert mask_secrets("aws_AKIA" + "0" * 16) == "aws_[REDACTED_SECRET]"
+    assert mask_secrets("task-01234567890123456789") == "task-01234567890123456789"
+    assert mask_secrets("disk_cache_12345678901234567890") == "disk_cache_12345678901234567890"
