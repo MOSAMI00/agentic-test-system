@@ -599,3 +599,53 @@ def test_rcfix_c_step2_and_step5_baseline_evidence_ids_differ_same_run() -> None
     ids = {r.evidence_id for r in rows}
     assert ids == {"ev-step2-id", "ev-step5-id"}
     conn.close()
+
+
+def test_edges_norm_dotdot_and_case(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DI-WP-08 (row 42b): collapse '..' segments and lowercase on Windows in can_reuse_baseline_evidence."""
+    import os
+    from agentic_test.core.models import BaselineCoverageMap
+    from agentic_test.workflow.edges import can_reuse_baseline_evidence
+
+    monkeypatch.setattr(os, "name", "nt")
+    snap = _snap(existing_tests=(Path("tests/sub/../test_a.py"),))
+    plan = _plan(existing_tests_to_run=(Path("Tests/TEST_A.py"),))
+    pre_ev = _ev("ev-pre", "run-norm", cid=None, exit_code=0)
+    cov = BaselineCoverageMap(collection_failed=False, ignored_test_files=())
+    st = WorkflowState(
+        run_id="run-norm",
+        repo_path=Path("/repo"),
+        snapshot=snap,
+        plan=plan,
+        baseline_coverage=cov,
+        baseline_evidence=pre_ev,
+    )
+    assert can_reuse_baseline_evidence(st) is True
+
+
+def test_engine_rejects_duplicate_baseline_evidence_id() -> None:
+    """DI-WP-08 (row 42c): reject candidate evidence reusing baseline_evidence.evidence_id."""
+    conn = get_connection(":memory:")
+    init_db(conn)
+    repo = SQLiteRepository(conn)
+    es = SQLiteEventStore(conn)
+    engine = WorkflowEngine(repository=repo, event_store=es)
+    repo.save_run(
+        run_id="r-dup",
+        repo_path=Path("/repo"),
+        current_commit="c1",
+        base_commit="b1",
+        branch_name="main",
+        final_status="RUNNING",
+    )
+    base_ev = _ev("ev-same", "r-dup", cid=None, exit_code=0)
+    cand_ev = _ev("ev-same", "r-dup", cid="c1", exit_code=0)
+    st = WorkflowState(
+        run_id="r-dup",
+        repo_path=Path("/repo"),
+        baseline_evidence=base_ev,
+        evidences=(cand_ev,),
+    )
+    with pytest.raises(ValueError, match="Duplicate evidence_id"):
+        engine._persist_node_artifacts("execute_sandbox_node", st)
+    conn.close()

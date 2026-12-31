@@ -6,6 +6,8 @@ All routers are pure functions taking an immutable WorkflowState and returning
 the exact name of the destination node to execute next.
 """
 
+import os
+import posixpath
 from pathlib import Path
 
 from agentic_test.core.models import ValidationStatus, WorkflowRoute
@@ -28,10 +30,10 @@ def can_reuse_baseline_evidence(state: WorkflowState) -> bool:
         return False
 
     def _norm(p: Path) -> str:
-        s = p.as_posix().replace("\\", "/")
+        s = posixpath.normpath(p.as_posix().replace("\\", "/"))
         while s.startswith("./"):
             s = s[2:]
-        return s
+        return s.lower() if os.name == "nt" else s
 
     ignored = {_norm(p) for p in state.baseline_coverage.ignored_test_files}
     executed = {_norm(p) for p in state.snapshot.existing_test_files} - ignored

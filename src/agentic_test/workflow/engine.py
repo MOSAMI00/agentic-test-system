@@ -234,12 +234,14 @@ class WorkflowEngine:
                 self.repository.save_candidate(cand_to_save)
 
         elif node_name == "execute_sandbox_node":
+            baseline_id: Optional[str] = None
             if state.baseline_evidence is not None:
                 base_to_save = (
                     state.baseline_evidence
                     if state.baseline_evidence.run_id == state.run_id
                     else state.baseline_evidence.model_copy(update={"run_id": state.run_id})
                 )
+                baseline_id = base_to_save.evidence_id
                 self.repository.save_evidence(base_to_save)
             for evidence in state.evidences:
                 ev_to_save = (
@@ -247,6 +249,10 @@ class WorkflowEngine:
                     if evidence.run_id == state.run_id
                     else evidence.model_copy(update={"run_id": state.run_id})
                 )
+                if baseline_id is not None and ev_to_save.evidence_id == baseline_id:
+                    raise ValueError(
+                        f"Duplicate evidence_id '{ev_to_save.evidence_id}' collides with baseline_evidence."
+                    )
                 self.repository.save_evidence(ev_to_save)
 
         elif node_name == "diagnose_failure_node":
