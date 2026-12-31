@@ -207,19 +207,29 @@ def default_create_workflow_engine(
                     "Configure AGENTIC_TEST_API_KEY, OPENROUTER_API_KEY, GEMINI_API_KEY, GOOGLE_API_KEY, "
                     "OPENAI_API_KEY, or run with --offline for local deterministic execution."
                 )
-            from agentic_test.generation.litellm_service import LiteLLMService
+            from agentic_test.generation.litellm_service import LiteLLMService, RunBudgetTracker
 
-            live_llm = LiteLLMService(
+            shared_budget = RunBudgetTracker(max_requests=20)
+            gen_llm = LiteLLMService(
                 model=configured_model,
                 api_key=selected_key,
                 allow_external_transmission=True,
+                budget_tracker=shared_budget,
+                budget_purpose="generation",
             )
             generation_service = GenerationService(
-                llm_service=live_llm,
+                llm_service=gen_llm,
                 repo_root=repo_path,
             )
             if diagnosis_service is None:
-                diagnosis_service = DiagnosisService(llm_service=live_llm)
+                diag_llm = LiteLLMService(
+                    model=configured_model,
+                    api_key=selected_key,
+                    allow_external_transmission=True,
+                    budget_tracker=shared_budget,
+                    budget_purpose="diagnosis",
+                )
+                diagnosis_service = DiagnosisService(llm_service=diag_llm)
 
         docker_mgr: Optional[SandboxManager] = (
             execution_service._sandbox_manager if execution_service is not None else None

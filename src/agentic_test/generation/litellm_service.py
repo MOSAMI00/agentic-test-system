@@ -204,6 +204,7 @@ class LiteLLMService(LLMService):
         timeout: float = 30.0,
         *,
         sleep_fn: Callable[[float], None] = time.sleep,
+        budget_purpose: str = "general",
     ) -> None:
         self._model: str = model
         self._allow_external_transmission: bool = allow_external_transmission
@@ -214,6 +215,7 @@ class LiteLLMService(LLMService):
         self._budget_tracker: RunBudgetTracker = (
             budget_tracker if budget_tracker is not None else RunBudgetTracker(max_requests=20)
         )
+        self._budget_purpose: str = budget_purpose
         self._max_retries: int = _validate_int_min("max_retries", max_retries, 0)
         self._timeout: float = _validate_finite_float_range(
             "timeout", timeout, min_value=0.0, strict_min=True
@@ -376,7 +378,7 @@ class LiteLLMService(LLMService):
 
         while attempts < max_attempts:
             # Pre-dispatch budget gate (increments attempt count before network call)
-            self._budget_tracker.record_preflight()
+            self._budget_tracker.record_preflight(purpose=self._budget_purpose)
             attempts += 1
 
             try:
