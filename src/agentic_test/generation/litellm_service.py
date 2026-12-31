@@ -30,6 +30,7 @@ from litellm.exceptions import (
 from pydantic import BaseModel, SecretStr
 
 from agentic_test.core.protocols.llm import LLMService
+from agentic_test.core.redaction import mask_secrets
 from agentic_test.generation.exceptions import (
     LLMCommunicationError,
     LLMNonRetryableRequestError,
@@ -300,17 +301,20 @@ class LiteLLMService(LLMService):
         # 2. Credential Resolution
         api_key_str = self._resolve_api_key()
 
-        # 3. Payload Construction
+        # 3. Payload Construction (defensive gateway redaction per CC-GE-02, Option A)
+        safe_system_instruction = mask_secrets(system_instruction)
+        safe_prompt = mask_secrets(prompt)
+
         def _build_messages_and_format(mode: str) -> Tuple[List[Dict[str, str]], Dict[str, Any]]:
             if mode == "json_object":
                 schema_hint = json.dumps(response_schema.model_json_schema())
                 user_content = (
-                    f"{prompt}\n\n"
+                    f"{safe_prompt}\n\n"
                     f"Respond with a single JSON object matching this schema:\n{schema_hint}"
                 )
                 fmt: Dict[str, Any] = {"type": "json_object"}
             else:
-                user_content = prompt
+                user_content = safe_prompt
                 fmt = {
                     "type": "json_schema",
                     "json_schema": {
@@ -321,7 +325,7 @@ class LiteLLMService(LLMService):
                 }
             return (
                 [
-                    {"role": "system", "content": system_instruction},
+                    {"role": "system", "content": safe_system_instruction},
                     {"role": "user", "content": user_content},
                 ],
                 fmt,

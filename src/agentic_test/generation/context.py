@@ -698,9 +698,9 @@ class ContextAssembler:
     ) -> str:
         """Constructs full prompt representation for token estimation."""
         parts = [
-            f"Target Symbol: {target_symbol.qualified_name} ({target_symbol.symbol_type.value})",
+            f"Target Symbol: {mask_secrets(target_symbol.qualified_name)} ({target_symbol.symbol_type.value})",
             f"Signature: {mask_secrets(target_symbol.signature)}",
-            f"Source File: {target_symbol.file_path}",
+            f"Source File: {mask_secrets(str(target_symbol.file_path))}",
         ]
         if canonical_import_hint:
             parts.append(mask_secrets(canonical_import_hint))
