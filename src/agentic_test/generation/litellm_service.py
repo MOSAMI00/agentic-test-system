@@ -155,11 +155,26 @@ class RunBudgetTracker:
         """Total outbound request attempts recorded so far."""
         return self._total_requests
 
-    def record_preflight(self) -> None:
+    @property
+    def diagnosis_reserve(self) -> int:
+        """Number of budget slots reserved for diagnosis (DFR-WP-12 / row 11)."""
+        return max(1, self._max_requests // 5) if self._max_requests > 1 else 0
+
+    def record_preflight(self, *, purpose: str = "general") -> None:
         """
         Records an outbound request attempt before dispatch.
-        Raises LLMCommunicationError if budget would be exceeded.
+        Generation cannot consume the diagnosis reserve (DFR-WP-12 / row 11).
+        Raises LLMRunAbortError if budget would be exceeded.
         """
+        if (
+            purpose == "generation"
+            and self._max_requests > 1
+            and self._total_requests >= (self._max_requests - self.diagnosis_reserve)
+        ):
+            raise LLMRunAbortError(
+                f"Run-scoped LLM generation budget exceeded: {self.diagnosis_reserve} of "
+                f"{self._max_requests} slots reserved for diagnosis."
+            )
         if self._total_requests >= self._max_requests:
             raise LLMRunAbortError(
                 f"Run-scoped LLM request budget exceeded: cap is {self._max_requests}, "
