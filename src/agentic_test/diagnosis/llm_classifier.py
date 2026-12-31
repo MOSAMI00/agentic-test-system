@@ -316,7 +316,7 @@ class CognitiveLLMClassifier:
         ):
             return DiagnosisResponseSchema(
                 category=FailureCategory.UNKNOWN,
-                confidence=raw_response.confidence,
+                confidence=0.0,
                 explanation=(
                     "Baseline regression run cannot be classified as INVALID_GENERATED_TEST; "
                     f"original explanation: {_sanitize_explanation(raw_response.explanation)}"
