@@ -493,13 +493,20 @@ class AnalysisService:
                     imports_by_test.setdefault(norm_t, set()).update(entry.imported_targets)
                 propagated = False
                 for cf_entry in conftest_imports:
-                    if not cf_entry.imported_targets:
-                        continue
                     cf_norm = normalize_repo_rel_posix(cf_entry.test_file, repo_path)
+                    extra_targets: Set[str] = set()
+                    cf_tree = parsed_test_asts.get(cf_norm)
+                    if cf_tree is not None:
+                        extra_targets.update(
+                            self._resolve_conftest_relative_imports(cf_norm, cf_tree)
+                        )
+                    combined_targets = set(cf_entry.imported_targets) | extra_targets
+                    if not combined_targets:
+                        continue
                     for t_rel in _surviving_tests_under(cf_norm):
                         t_norm = normalize_repo_rel_posix(t_rel, repo_path)
                         test_path_by_norm.setdefault(t_norm, t_rel)
-                        imports_by_test.setdefault(t_norm, set()).update(cf_entry.imported_targets)
+                        imports_by_test.setdefault(t_norm, set()).update(combined_targets)
                         propagated = True
                 if propagated:
                     test_imports = tuple(
@@ -538,6 +545,29 @@ class AnalysisService:
             test_conventions=test_conventions,
             test_imports=test_imports,
         )
+
+    @staticmethod
+    def _resolve_conftest_relative_imports(cf_norm: str, tree: ast.Module) -> Set[str]:
+        """Resolves relative ImportFrom targets in conftest.py strictly inside repo root (row 16i)."""
+        resolved: Set[str] = set()
+        pkg_parts = cf_norm.split("/")[:-1]
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom) or node.level <= 0:
+                continue
+            up = node.level - 1
+            if up > len(pkg_parts):
+                continue
+            base_parts = pkg_parts[: len(pkg_parts) - up] if up else list(pkg_parts)
+            mod_parts = node.module.split(".") if node.module else []
+            full_parts = [*base_parts, *mod_parts]
+            if not full_parts:
+                continue
+            mod_target = ".".join(full_parts)
+            resolved.add(mod_target)
+            for alias in node.names:
+                if alias.name != "*":
+                    resolved.add(f"{mod_target}.{alias.name}")
+        return resolved
 
     @staticmethod
     def _split_decorators_and_header(signature: str) -> tuple[list[str], str]:
