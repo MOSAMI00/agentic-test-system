@@ -175,8 +175,8 @@ class CollectionValidator(BaseValidator):
         :param static_gates_passed: Certifies that Gates 1 and 2 passed (default False; fail-closed).
         :return: ValidationResult with status PASSED or REJECTED_COLLECTION.
         """
-        # Reject if static gates were not confirmed
-        if not static_gates_passed:
+        # Reject if static gates were not explicitly confirmed as boolean True
+        if static_gates_passed is not True:
             return ValidationResult(
                 candidate_id=candidate.candidate_id,
                 status=ValidationStatus.REJECTED_COLLECTION,

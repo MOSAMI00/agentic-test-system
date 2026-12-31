@@ -547,7 +547,22 @@ class _SecurityASTVisitor(ast.NodeVisitor):
             if len(node.args) >= 1:
                 self._check_mode_expr(node.args[0], node.lineno)
             if len(node.args) >= 2:
-                self._check_mode_expr(node.args[1], node.lineno)
+                arg1 = node.args[1]
+                # Path.open(mode, buffering): allow integer buffering literals (e.g. -1),
+                # but still reject non-integer second positional arguments (e.g. 'w').
+                is_int_buffering = (
+                    isinstance(arg1, ast.Constant)
+                    and isinstance(arg1.value, int)
+                    and not isinstance(arg1.value, bool)
+                ) or (
+                    isinstance(arg1, ast.UnaryOp)
+                    and isinstance(arg1.op, (ast.USub, ast.UAdd))
+                    and isinstance(arg1.operand, ast.Constant)
+                    and isinstance(arg1.operand.value, int)
+                    and not isinstance(arg1.operand.value, bool)
+                )
+                if not is_int_buffering:
+                    self._check_mode_expr(arg1, node.lineno)
 
         for kw in node.keywords:
             if kw.arg == "mode":

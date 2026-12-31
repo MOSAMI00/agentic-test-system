@@ -55,6 +55,16 @@ class ValidationPipeline:
                 SecurityValidator(),
             )
 
+        if any(isinstance(v, CollectionValidator) for v in self._validators):
+            raise ValueError(
+                "CollectionValidator must be passed via 'collection_validator', not inside 'validators'."
+            )
+
+        if collection_validator is not None and sandbox_manager is not None:
+            raise ValueError(
+                "Cannot specify both 'collection_validator' and 'sandbox_manager'; pass only one."
+            )
+
         if collection_validator is not None:
             self._collection_validator: Optional[CollectionValidator] = collection_validator
         elif sandbox_manager is not None:
@@ -151,6 +161,26 @@ class ValidationPipeline:
             self._collection_validator is not None
             and self._collection_validator not in self._validators
         ):
+            has_syntax = any(isinstance(v, SyntaxValidator) for v in self._validators)
+            has_security = any(isinstance(v, SecurityValidator) for v in self._validators)
+            if not (has_syntax and has_security):
+                msg = (
+                    "Both SyntaxValidator (Gate 1) and SecurityValidator (Gate 2) must pass "
+                    "before dispatching to Gate 3 collection validation."
+                )
+                blocked_result = ValidationResult(
+                    candidate_id=candidate.candidate_id,
+                    status=ValidationStatus.QUARANTINED,
+                    gate="STATIC_PIPELINE",
+                    passed=False,
+                    error_message=msg,
+                    diagnostics=(msg,),
+                )
+                updated_candidate = self._reconstruct_candidate(
+                    candidate, ValidationStatus.QUARANTINED, quarantine_reason=msg
+                )
+                return updated_candidate, blocked_result
+
             coll_result = self._collection_validator.validate(
                 candidate=candidate,
                 static_gates_passed=True,
