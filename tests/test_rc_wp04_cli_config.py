@@ -104,46 +104,137 @@ def test_cli02_forwards_resource_limits_to_execution_service(tmp_path: Path, mon
 
 
 def test_cli03_effective_cov_source_consistent_custom_lib(tmp_path: Path) -> None:
-    repo = _make_repo(tmp_path)
-    (repo / "lib").mkdir()
-    (repo / "lib" / "mod.py").write_text("def f(): return 1\n", encoding="utf-8")
-    (repo / "tests").mkdir()
-    (repo / "tests" / "test_ok.py").write_text("def test_f(): assert True\n", encoding="utf-8")
+    import json
+    from typing import Literal, Optional, Tuple
+    from agentic_test.core.protocols.sandbox import ExecutionRawResult, SandboxConfig
+    from agentic_test.core.topology import default_container_cov_source
 
-    fake_sb = MockSandboxManager()
-    svc = ExecutionService(sandbox_manager=fake_sb, source_root=repo)
-    snap = _make_custom_lib_snapshot(repo)
-    _, base_ev = svc.capture_baseline_coverage(snapshot=snap, run_id="r-cli03")
+    class _DeterministicCoverageSandbox:
+        def __init__(self) -> None:
+            self.commands: list[list[str]] = []
+            self._configs: dict[str, SandboxConfig] = {}
+            self._call = 0
 
-    sym = SymbolContract(
-        symbol_type=SymbolType.FUNCTION,
-        qualified_name="mod.f",
-        file_path=Path("lib/mod.py"),
-        signature="f() -> int",
-        docstring="d",
-        line_range=(1, 1),
+        def create_environment(self, config: SandboxConfig) -> str:
+            cid = f"fake-{len(self._configs) + 1}"
+            self._configs[cid] = config
+            return cid
+
+        def cleanup(self, container_id: str) -> None:
+            self._configs.pop(container_id, None)
+
+        def execute_command(
+            self,
+            container_id: str,
+            command: list[str],
+            workdir: str = "/workspace/src",
+        ) -> ExecutionRawResult:
+            config = self._configs[container_id]
+            self.commands.append(list(command))
+            self._call += 1
+            out_dir = next(host for host, ctr in config.read_write_mounts.items() if ctr == "/workspace/output")
+            if self._call == 1:
+                cov = {
+                    "totals": {
+                        "covered_lines": 50,
+                        "num_statements": 100,
+                        "covered_branches": 20,
+                        "num_branches": 50,
+                        "percent_covered": 50.0,
+                    }
+                }
+                (out_dir / ".coverage").write_bytes(b"BASELINE_COV_BYTES")
+            else:
+                cov = {
+                    "totals": {
+                        "covered_lines": 75,
+                        "num_statements": 100,
+                        "covered_branches": 30,
+                        "num_branches": 50,
+                        "percent_covered": 75.0,
+                    }
+                }
+            (out_dir / "coverage.json").write_text(json.dumps(cov), encoding="utf-8")
+            return ExecutionRawResult(
+                exit_code=0,
+                stdout="1 passed",
+                stderr="",
+                duration_sec=0.1,
+                timed_out=False,
+                oom_killed=False,
+            )
+
+    cases: Tuple[Tuple[str, Tuple[str, ...], Literal["src", "flat", "custom"], Tuple[str, ...], Optional[str], str], ...] = (
+        ("custom_lib_default", ("lib", "tests"), "custom", ("lib",), None, "/workspace/src/lib"),
+        ("normal_src_default", ("src", "tests"), "src", ("src",), None, "/workspace/src"),
+        ("custom_lib_explicit", ("lib", "tests"), "custom", ("lib",), "/workspace/src/custom_pkg", "/workspace/src/custom_pkg"),
     )
-    plan = ExecutionPlan(
-        plan_id="p1",
-        route=WorkflowRoute.ROUTE_TO_TEST_GENERATION,
-        target_symbols=(sym,),
-        rationale="r",
-        decision_hash="h",
-    )
-    cand = TestCandidate(
-        candidate_id="c1",
-        run_id="r-cli03",
-        target_symbol_name="mod.f",
-        test_file_path=Path("tests/test_gen.py"),
-        candidate_code="def test_gen(): assert True",
-        imports=(),
-        validation_status=ValidationStatus.PASSED,
-    )
-    # Check comparability BEFORE execute_candidate releases baseline settings
-    assert svc._verify_settings_comparable(base_ev) is True
-    # Explicit override control (CC-EX-03) stays un-overridden
-    svc_exp = ExecutionService(sandbox_manager=fake_sb, source_root=repo, cov_source="/workspace/src/custom_pkg")
-    assert svc_exp._cov_source == "/workspace/src/custom_pkg"
+    for name, layout_dirs, layout_kind, source_roots, explicit_cov_source, expected_cov_source in cases:
+        repo = tmp_path / name
+        for d in layout_dirs:
+            (repo / d).mkdir(parents=True, exist_ok=True)
+        (repo / layout_dirs[0] / "mod.py").write_text("def f() -> int:\n    return 1\n", encoding="utf-8")
+        (repo / "tests" / "test_ok.py").write_text("def test_f() -> None:\n    assert True\n", encoding="utf-8")
+
+        layout = ProjectLayout(
+            layout_kind=layout_kind,
+            source_roots=tuple(Path(x) for x in source_roots),
+            test_paths=(Path("tests"),),
+        )
+        if explicit_cov_source is None:
+            assert default_container_cov_source(layout) == expected_cov_source
+
+        sb = _DeterministicCoverageSandbox()
+        if explicit_cov_source is not None:
+            svc = ExecutionService(sandbox_manager=sb, source_root=repo, cov_branch=True, cov_source=explicit_cov_source)
+        else:
+            svc = ExecutionService(sandbox_manager=sb, source_root=repo, cov_branch=True)
+
+        snap = RepositorySnapshot(
+            repo_path=repo,
+            current_commit="c1",
+            base_commit="b1",
+            branch_name="main",
+            source_tree_hash="h1",
+            existing_test_files=(Path("tests/test_ok.py"),),
+            project_layout=layout,
+            is_valid=True,
+        )
+        _, base_ev = svc.capture_baseline_coverage(snapshot=snap, run_id=f"r-{name}")
+        base_settings = svc.get_evidence_settings(base_ev.evidence_id)
+        assert base_settings is not None
+        assert base_settings.cov_source == expected_cov_source
+        assert svc._verify_settings_comparable(base_ev) is True
+
+        sym = SymbolContract(
+            symbol_type=SymbolType.FUNCTION,
+            qualified_name="mod.f",
+            file_path=Path(f"{layout_dirs[0]}/mod.py"),
+            signature="f() -> int",
+            docstring="d",
+            line_range=(1, 2),
+        )
+        plan = ExecutionPlan(
+            plan_id="p1",
+            route=WorkflowRoute.ROUTE_TO_TEST_GENERATION,
+            target_symbols=(sym,),
+            rationale="r",
+            decision_hash="h",
+        )
+        cand = TestCandidate(
+            candidate_id="c1",
+            run_id=f"r-{name}",
+            target_symbol_name="mod.f",
+            test_file_path=Path("tests/test_gen.py"),
+            candidate_code="def test_gen() -> None:\n    assert True\n",
+            imports=(),
+            validation_status=ValidationStatus.PASSED,
+        )
+        cand_ev = svc.execute_candidate(plan, cand, baseline_evidence=base_ev, run_id=f"r-{name}")
+        cand_cmd = " ".join(sb.commands[1])
+        assert f"--cov={expected_cov_source}" in cand_cmd
+        assert cand_ev.line_coverage_delta == 25.0
+        assert cand_ev.branch_coverage_delta == 20.0
 
 
 def test_cli04_api_key_discovery_google_and_agentic_without_leak(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
