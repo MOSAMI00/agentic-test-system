@@ -99,11 +99,10 @@ def _execute_new_run(
         print_error(str(exc))
         raise typer.Exit(code=2)
 
-    # Persist initial run record before emitting event to satisfy foreign key constraints
-    conn = init_database(db_path)
+    # Reuse engine's single SQLite connection so repository and event store share transactions (DFR-WP-10)
     try:
-        repo = SQLiteRepository(conn)
-        event_store = SQLiteEventStore(conn)
+        repo = engine.repository
+        event_store = engine.event_store
 
         repo.save_run(
             run_id=run_id,
@@ -142,7 +141,6 @@ def _execute_new_run(
             print_error(f"Workflow execution failed: {exc}")
             raise typer.Exit(code=1)
     finally:
-        conn.close()
         if getattr(engine, "repository", None) is not None and hasattr(engine.repository, "close"):
             engine.repository.close()
 

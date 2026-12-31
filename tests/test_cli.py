@@ -162,6 +162,8 @@ def test_cli_run_success_exit_0(runner: CliRunner, git_repo: Path, db_path: Path
 
     def mock_factory(db_path: Path, repo_path: Path, **kwargs: object) -> MagicMock:
         mock_engine = MagicMock(spec=WorkflowEngine)
+        mock_engine.repository = MagicMock()
+        mock_engine.event_store = MagicMock()
         mock_engine.run.return_value = WorkflowState(
             run_id="run-cli-001",
             repo_path=repo_path,
@@ -186,6 +188,8 @@ def test_cli_run_workflow_failed_exit_1(runner: CliRunner, git_repo: Path, db_pa
     """Verifies workflow failure returns exit code 1."""
     def mock_factory(db_path: Path, repo_path: Path, **kwargs: object) -> MagicMock:
         mock_engine = MagicMock(spec=WorkflowEngine)
+        mock_engine.repository = MagicMock()
+        mock_engine.event_store = MagicMock()
         mock_engine.run.side_effect = RuntimeError("Container execution timeout")
         return mock_engine
 
@@ -200,6 +204,8 @@ def test_cli_run_workflow_state_failed_exit_1(runner: CliRunner, git_repo: Path,
     """Verifies that if WorkflowState.final_status is FAILED, CLI exits with code 1."""
     def mock_factory(db_path: Path, repo_path: Path, **kwargs: object) -> MagicMock:
         mock_engine = MagicMock(spec=WorkflowEngine)
+        mock_engine.repository = MagicMock()
+        mock_engine.event_store = MagicMock()
         mock_engine.run.return_value = WorkflowState(
             run_id="run-fail-state",
             repo_path=repo_path,
@@ -230,6 +236,8 @@ def test_cli_run_application_bug_warning(runner: CliRunner, git_repo: Path, db_p
 
     def mock_factory(db_path: Path, repo_path: Path, **kwargs: object) -> MagicMock:
         mock_engine = MagicMock(spec=WorkflowEngine)
+        mock_engine.repository = MagicMock()
+        mock_engine.event_store = MagicMock()
         mock_engine.run.return_value = WorkflowState(
             run_id="run-app-bug",
             repo_path=repo_path,
@@ -545,6 +553,9 @@ def test_cli_run_bootstrap_mode(runner: CliRunner, git_repo: Path, db_path: Path
 
     def mock_factory(db_path: Path, repo_path: Path, **kwargs: object) -> MagicMock:
         mock_engine = MagicMock(spec=WorkflowEngine)
+        _conn = init_database(db_path)
+        mock_engine.repository = SQLiteRepository(_conn)
+        mock_engine.event_store = SQLiteEventStore(_conn)
 
         def mock_run(state: WorkflowState) -> WorkflowState:
             captured_initial_state.append(state)
