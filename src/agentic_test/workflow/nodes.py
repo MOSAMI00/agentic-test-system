@@ -18,6 +18,7 @@ from agentic_test.core.models import (
     SymbolContract,
     TestCandidate,
     ValidationStatus,
+    compute_symbol_id,
 )
 from agentic_test.core.state import WorkflowState
 from agentic_test.diagnosis.service import DiagnosisService
@@ -226,13 +227,21 @@ def diagnose_failure_node(
     diagnoses_list: List[FailureDiagnosis] = []
     candidate_by_id = {c.candidate_id: c for c in state.candidates}
 
-    symbol_by_name: Dict[str, SymbolContract] = {}
+    # Key by deterministic symbol_id instead of qualified_name (DFR-WP-13 / row 16e).
+    symbol_by_id: Dict[str, SymbolContract] = {}
+    ids_by_qname: Dict[str, List[str]] = {}
     if state.plan and state.plan.target_symbols:
         for s in state.plan.target_symbols:
-            symbol_by_name[s.qualified_name] = s
+            sid = s.symbol_id or compute_symbol_id(s.file_path, s.qualified_name, s.symbol_type)
+            if sid not in symbol_by_id:
+                symbol_by_id[sid] = s
+                ids_by_qname.setdefault(s.qualified_name, []).append(sid)
     if state.snapshot and state.snapshot.affected_symbols:
         for s in state.snapshot.affected_symbols:
-            symbol_by_name.setdefault(s.qualified_name, s)
+            sid = s.symbol_id or compute_symbol_id(s.file_path, s.qualified_name, s.symbol_type)
+            if sid not in symbol_by_id:
+                symbol_by_id[sid] = s
+                ids_by_qname.setdefault(s.qualified_name, []).append(sid)
 
     # 1. Check baseline evidence for failure
     snapshot_contract_changes = (
@@ -247,8 +256,8 @@ def diagnose_failure_node(
             else None
         )
         baseline_sym = (
-            next(iter(symbol_by_name.values()))
-            if len(symbol_by_name) == 1
+            next(iter(symbol_by_id.values()))
+            if len(symbol_by_id) == 1
             else (state.snapshot.affected_symbols[0] if state.snapshot and state.snapshot.affected_symbols else None)
         )
         diag = diagnosis_service.diagnose(
@@ -272,7 +281,10 @@ def diagnose_failure_node(
             resolved_symbol: Optional[Union[str, SymbolContract]] = target_sym
             candidate_diff: Optional[str] = None
             if cand and target_sym:
-                symbol_contract = symbol_by_name.get(target_sym)
+                matching_ids = ids_by_qname.get(target_sym, [])
+                symbol_contract = (
+                    symbol_by_id[matching_ids[0]] if len(matching_ids) == 1 else None
+                )
                 if symbol_contract is not None:
                     resolved_symbol = symbol_contract
                     if state.snapshot and state.snapshot.diff_hunks:
