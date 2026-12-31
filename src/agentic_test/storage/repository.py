@@ -3,12 +3,13 @@ Relational repository and workflow state checkpointer for the Agentic Test Gener
 Adheres strictly to Stage 3 Section 4.4.7 (Listing 4.4) and Slice 1.6.2C contracts.
 """
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from enum import Enum
 import json
 from pathlib import Path
 import sqlite3
-from typing import Any, List, Optional, Union
+from typing import Any, Iterator, List, Optional, Union
 import uuid
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -74,6 +75,32 @@ class SQLiteRepository:
             self._conn = get_connection(target)
             init_db(self._conn)
             self._owns_connection = True
+        self._tx_depth: int = 0
+
+    @property
+    def in_transaction(self) -> bool:
+        """True while inside an explicit repository.transaction() block."""
+        return self._tx_depth > 0
+
+    def _maybe_commit(self) -> None:
+        if self._tx_depth == 0:
+            self._conn.commit()
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Groups repository and shared-connection event-store writes atomically (DI-WP-10)."""
+        self._tx_depth += 1
+        try:
+            yield
+        except BaseException:
+            self._tx_depth -= 1
+            if self._tx_depth == 0:
+                self._conn.rollback()
+            raise
+        else:
+            self._tx_depth -= 1
+            if self._tx_depth == 0:
+                self._conn.commit()
 
     def close(self) -> None:
         """Closes the underlying SQLite connection only when owned by this repository (ST-03)."""
@@ -168,7 +195,7 @@ class SQLiteRepository:
                 target_run.error_message,
             ),
         )
-        self._conn.commit()
+        self._maybe_commit()
         return target_run
 
     def get_run(self, run_id: str) -> Optional[RunRecord]:
@@ -254,7 +281,7 @@ class SQLiteRepository:
                 candidate.created_at.isoformat(),
             ),
         )
-        self._conn.commit()
+        self._maybe_commit()
         return candidate
 
     def get_candidate(self, candidate_id: str) -> Optional[TestCandidate]:
@@ -398,7 +425,7 @@ class SQLiteRepository:
                 evidence.created_at.isoformat(),
             ),
         )
-        self._conn.commit()
+        self._maybe_commit()
         return evidence
 
     def get_evidence(self, evidence_id: str) -> Optional[ExecutionEvidence]:
@@ -581,7 +608,7 @@ class SQLiteRepository:
                 diagnosis.created_at.isoformat(),
             ),
         )
-        self._conn.commit()
+        self._maybe_commit()
         return diagnosis
 
     def get_diagnosis(self, diagnosis_id: str) -> Optional[FailureDiagnosis]:
@@ -688,7 +715,7 @@ class SQLiteRepository:
                 final_created_at.isoformat(),
             ),
         )
-        self._conn.commit()
+        self._maybe_commit()
 
         return CheckpointRecord(
             checkpoint_id=final_checkpoint_id,

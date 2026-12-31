@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 import sqlite3
 from types import MappingProxyType
-from typing import Any, List, Optional, Union
+from typing import Any, Callable, List, Optional, Union
 import uuid
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -71,6 +71,12 @@ class SQLiteEventStore:
             self._conn = get_connection(target)
             init_db(self._conn)
             self._owns_connection = True
+
+        self._tx_check: Optional[Callable[[], bool]] = None
+
+    def set_transaction_check(self, check: Optional[Callable[[], bool]]) -> None:
+        """Shares an active-transaction predicate with SQLiteRepository on the same connection."""
+        self._tx_check = check
 
     def close(self) -> None:
         """Closes the underlying SQLite connection only when owned by this store (ST-03)."""
@@ -147,7 +153,8 @@ class SQLiteEventStore:
                 emitted_at_str,
             ),
         )
-        self._conn.commit()
+        if self._tx_check is None or not self._tx_check():
+            self._conn.commit()
 
         return EventRecord(
             event_id=final_event_id,

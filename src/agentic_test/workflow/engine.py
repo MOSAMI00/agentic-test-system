@@ -76,6 +76,8 @@ class WorkflowEngine:
         self.diagnosis_service = diagnosis_service
         self.git_service = git_service
         self._current_run: Optional[RunRecord] = None
+        if self.event_store.connection is self.repository.connection:
+            self.event_store.set_transaction_check(lambda: self.repository.in_transaction)
 
     @property
     def current_run(self) -> Optional[RunRecord]:
@@ -329,23 +331,24 @@ class WorkflowEngine:
                 # Invoke the node wrapper
                 state = self._dispatch_node(current_node, state)
 
-                # Persist intermediate entities
-                self._persist_node_artifacts(current_node, state)
+                # Persist intermediate entities, event, and checkpoint atomically (DI-WP-10)
+                with self.repository.transaction():
+                    self._persist_node_artifacts(current_node, state)
 
-                # Telemetry: NODE_COMPLETED
-                self.event_store.emit_event(
-                    run_id=state.run_id,
-                    event_type="NODE_COMPLETED",
-                    node_name=current_node,
-                    payload={"step_index": step_index},
-                )
+                    # Telemetry: NODE_COMPLETED
+                    self.event_store.emit_event(
+                        run_id=state.run_id,
+                        event_type="NODE_COMPLETED",
+                        node_name=current_node,
+                        payload={"step_index": step_index},
+                    )
 
-                # Persist checkpoint after successful completion
-                self.repository.save_checkpoint(
-                    state=state,
-                    step_index=step_index,
-                    node_name=current_node,
-                )
+                    # Persist checkpoint after successful completion
+                    self.repository.save_checkpoint(
+                        state=state,
+                        step_index=step_index,
+                        node_name=current_node,
+                    )
 
                 # Terminal handling on report_node
                 if current_node == "report_node":
