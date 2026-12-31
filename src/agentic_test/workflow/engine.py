@@ -8,7 +8,7 @@ using SQLiteRepository and SQLiteEventStore. Does not use LangGraph or external 
 
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Optional, Set, Tuple
+from typing import Any, Dict, Optional, Set, Tuple
 
 from agentic_test.analysis.service import AnalysisService
 from agentic_test.core.redaction import mask_secrets
@@ -64,6 +64,7 @@ class WorkflowEngine:
         validation_pipeline: Optional[ValidationPipeline] = None,
         execution_service: Optional[ExecutionService] = None,
         diagnosis_service: Optional[DiagnosisService] = None,
+        git_service: Optional[Any] = None,
     ) -> None:
         self.repository = repository
         self.event_store = event_store
@@ -73,6 +74,7 @@ class WorkflowEngine:
         self.validation_pipeline = validation_pipeline
         self.execution_service = execution_service
         self.diagnosis_service = diagnosis_service
+        self.git_service = git_service
         self._current_run: Optional[RunRecord] = None
 
     @property
@@ -89,9 +91,11 @@ class WorkflowEngine:
                 state.snapshot.branch_name,
             )
         try:
-            from agentic_test.analysis.git_service import GitService
+            svc = self.git_service
+            if svc is None:
+                from agentic_test.analysis.git_service import GitService
 
-            svc = GitService(state.repo_path)
+                svc = GitService(state.repo_path)
             commit = svc.get_head_commit()
             branch = svc.get_branch_name()
             return commit, commit, branch
@@ -360,6 +364,11 @@ class WorkflowEngine:
                             final_status="FAILED" if state.final_status == "FAILED" else "COMPLETED",
                             error_message=state.error_message,
                         )
+                    try:
+                        from agentic_test.reporting.exporter import export_run_artifacts
+                        export_run_artifacts(state)
+                    except Exception:
+                        pass
 
                 # Determine next node via router edges
                 current_node = self._resolve_next_node(current_node, state)

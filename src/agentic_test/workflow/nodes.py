@@ -330,9 +330,4 @@ def report_node(state: WorkflowState) -> WorkflowState:
         completed_state = state.model_copy(update=updates)
     else:
         completed_state = state.model_copy(update={"final_status": "COMPLETED"})
-    try:
-        from agentic_test.reporting.exporter import export_run_artifacts
-        export_run_artifacts(completed_state)
-    except Exception:
-        pass
     return completed_state
