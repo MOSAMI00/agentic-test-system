@@ -265,9 +265,10 @@ class ExecutionService:
         self._cpu_quota = validated_cpu
         self._pids_limit = validated_pids
         self._project_layout: Optional[ProjectLayout] = project_layout
+        self._cov_source_explicit = cov_source != "/workspace/src"
         self._cov_source = (
             default_container_cov_source(self._resolve_layout(), fallback=cov_source)
-            if cov_source == "/workspace/src"
+            if not self._cov_source_explicit
             else cov_source
         )
         self._cov_branch = bool(cov_branch)
@@ -445,9 +446,13 @@ class ExecutionService:
         ]
 
         cov_source = (
-            default_container_cov_source(snapshot.project_layout)
-            if snapshot.project_layout.source_roots
-            else self._cov_source
+            self._cov_source
+            if self._cov_source_explicit
+            else (
+                default_container_cov_source(snapshot.project_layout)
+                if snapshot.project_layout.source_roots
+                else self._cov_source
+            )
         )
 
         scratch_dir: Optional[Path] = None
@@ -460,6 +465,7 @@ class ExecutionService:
             scratch_dir = Path(
                 tempfile.mkdtemp(prefix="agentic_baseline_cov_", dir=str(scratch_base) if scratch_base else None)
             )
+            os.chmod(scratch_dir, 0o1777)
             coveragerc_path = scratch_dir / ".coveragerc"
             coveragerc_path.write_text(
                 f"[run]\nbranch = {'true' if self._cov_branch else 'false'}\n"
@@ -467,6 +473,7 @@ class ExecutionService:
                 "[json]\nshow_contexts = true\n",
                 encoding="utf-8",
             )
+            os.chmod(coveragerc_path, 0o644)
 
             cmd = self._runner.construct_command_for_paths(
                 tests_paths=run_tests_paths,
@@ -558,6 +565,11 @@ class ExecutionService:
                 if (coverage_metrics.is_valid and self._cov_branch)
                 else None
             )
+            parsed_summary = self._runner.parse_test_outcomes(
+                stdout=raw_result.stdout,
+                stderr=raw_result.stderr,
+                exit_code=raw_result.exit_code,
+            )
             evidence = ExecutionEvidence(
                 evidence_id=evidence_id,
                 run_id=effective_run_id,
@@ -565,7 +577,11 @@ class ExecutionService:
                 exit_code=raw_result.exit_code,
                 stdout=raw_result.stdout,
                 stderr=raw_result.stderr,
-                traceback=raw_result.stderr if raw_result.exit_code != 0 else "",
+                traceback=(
+                    (parsed_summary.traceback or raw_result.stderr or raw_result.stdout)
+                    if raw_result.exit_code != 0
+                    else ""
+                ),
                 duration_sec=raw_result.duration_sec,
                 timed_out=raw_result.timed_out,
                 line_coverage=line_cov,
@@ -585,10 +601,12 @@ class ExecutionService:
             in_flight_error = err
             raise
         finally:
-            if not integrity_verified:
-                self._verify_source_integrity(pre_source_hash, chained_cause=in_flight_error)
-            if scratch_dir is not None and not self._keep_artifacts:
-                shutil.rmtree(scratch_dir, ignore_errors=True)
+            try:
+                if not integrity_verified:
+                    self._verify_source_integrity(pre_source_hash, chained_cause=in_flight_error)
+            finally:
+                if scratch_dir is not None and not self._keep_artifacts:
+                    shutil.rmtree(scratch_dir, ignore_errors=True)
 
     def execute_candidates(
         self,
