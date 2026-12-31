@@ -387,3 +387,129 @@ def test_wf01_d_unrelated_legacy_failure_not_attributed_to_edited_symbol() -> No
     diag_svc = MagicMock()
     diagnose_failure_node(after_exec, diag_svc)
     diag_svc.diagnose.assert_not_called()
+
+
+def test_wf03_e_quarantined_mismatch_routes_to_sandbox() -> None:
+    from agentic_test.core.models import BaselineCoverageMap
+
+    q_cand = _cand("c1", run_id="r-e", status=ValidationStatus.QUARANTINED)
+    snap = _snap(existing_tests=(Path("tests/test_a.py"), Path("tests/test_legacy.py")))
+    plan = _plan(existing_tests_to_run=(Path("tests/test_a.py"),))
+    cov = BaselineCoverageMap(collection_failed=False, ignored_test_files=())
+    st = WorkflowState(
+        run_id="r-e",
+        repo_path=Path("/repo"),
+        snapshot=snap,
+        plan=plan,
+        candidates=(q_cand,),
+        baseline_coverage=cov,
+        baseline_evidence=_ev("ev-full", "r-e", cid=None, exit_code=1, stdout="legacy failed"),
+    )
+    assert route_after_validation(st) == "execute_sandbox_node"
+
+
+def test_wf03_f_quarantined_collection_failed_routes_to_sandbox() -> None:
+    from agentic_test.core.models import BaselineCoverageMap
+
+    q_cand = _cand("c1", run_id="r-f", status=ValidationStatus.QUARANTINED)
+    snap = _snap(existing_tests=(Path("tests/test_a.py"),))
+    plan = _plan(existing_tests_to_run=(Path("tests/test_a.py"),))
+    cov = BaselineCoverageMap(collection_failed=True, ignored_test_files=())
+    st = WorkflowState(
+        run_id="r-f",
+        repo_path=Path("/repo"),
+        snapshot=snap,
+        plan=plan,
+        candidates=(q_cand,),
+        baseline_coverage=cov,
+        baseline_evidence=_ev("ev-col", "r-f", cid=None, exit_code=2),
+    )
+    assert route_after_validation(st) == "execute_sandbox_node"
+
+
+def test_wf03_g_quarantined_reusable_failed_baseline_routes_to_diagnosis() -> None:
+    from agentic_test.core.models import BaselineCoverageMap
+
+    q_cand = _cand("c1", run_id="r-g", status=ValidationStatus.QUARANTINED)
+    snap = _snap(existing_tests=(Path("tests/test_a.py"),))
+    plan = _plan(existing_tests_to_run=(Path("tests/test_a.py"),))
+    cov = BaselineCoverageMap(collection_failed=False, ignored_test_files=())
+    st = WorkflowState(
+        run_id="r-g",
+        repo_path=Path("/repo"),
+        snapshot=snap,
+        plan=plan,
+        candidates=(q_cand,),
+        baseline_coverage=cov,
+        baseline_evidence=_ev("ev-fail", "r-g", cid=None, exit_code=1),
+    )
+    assert route_after_validation(st) == "diagnose_failure_node"
+
+
+def test_wf03_h_quarantined_none_baseline_nonempty_plan_routes_to_sandbox() -> None:
+    q_cand = _cand("c1", run_id="r-h", status=ValidationStatus.QUARANTINED)
+    plan = _plan(existing_tests_to_run=(Path("tests/test_a.py"),))
+    st = WorkflowState(
+        run_id="r-h",
+        repo_path=Path("/repo"),
+        candidates=(q_cand,),
+        plan=plan,
+        baseline_evidence=None,
+    )
+    assert route_after_validation(st) == "execute_sandbox_node"
+
+
+def test_wf03_i_engine_path_sends_planned_subset_evidence_to_diagnosis() -> None:
+    from agentic_test.core.models import BaselineCoverageMap, FailureCategory, FailureDiagnosis, TriageEngine
+
+    conn = get_connection(":memory:")
+    init_db(conn)
+    repo = SQLiteRepository(conn)
+    es = SQLiteEventStore(conn)
+
+    snap = _snap(existing_tests=(Path("tests/test_a.py"), Path("tests/test_legacy.py")))
+    plan = _plan(existing_tests_to_run=(Path("tests/test_a.py"),))
+    full_ev = _ev("ev-step2-full", "r-i", cid=None, exit_code=1, stdout="legacy failed")
+    subset_ev = _ev("ev-step5-subset", "r-i", cid=None, exit_code=1, stdout="test_a failed")
+    cov = BaselineCoverageMap(collection_failed=False, ignored_test_files=())
+
+    analysis = MagicMock()
+    analysis.analyze.return_value = snap
+    planner = MagicMock()
+    planner.plan.return_value = plan
+    gen = MagicMock()
+    gen.generate.return_value = [_cand("c-q", run_id="r-i", status=ValidationStatus.QUARANTINED)]
+    val = MagicMock()
+    val.validate_candidates.return_value = [(_cand("c-q", run_id="r-i", status=ValidationStatus.QUARANTINED), None)]
+    exec_svc = MagicMock()
+    exec_svc.capture_baseline_coverage.return_value = (cov, full_ev)
+    exec_svc.execute_regression_baseline.return_value = subset_ev
+    diag_svc = MagicMock()
+    diag_svc.diagnose.side_effect = lambda evidence, **_: FailureDiagnosis(
+        diagnosis_id="d-i",
+        evidence_id=evidence.evidence_id,
+        canonical_category=FailureCategory.APPLICATION_BUG,
+        confidence=0.9,
+        triage_engine=TriageEngine.DETERMINISTIC_RULE,
+        explanation="subset failed",
+        is_application_bug=True,
+    )
+
+    engine = WorkflowEngine(
+        repository=repo,
+        event_store=es,
+        analysis_service=analysis,
+        planner=planner,
+        generation_service=gen,
+        validation_pipeline=val,
+        execution_service=exec_svc,
+        diagnosis_service=diag_svc,
+    )
+    final_st = engine.run(WorkflowState(run_id="r-i", repo_path=Path("/repo")))
+    exec_svc.execute_regression_baseline.assert_called_once_with(plan=plan, run_id="r-i")
+    assert final_st.baseline_evidence == subset_ev
+    diag_svc.diagnose.assert_called_once()
+    _, diag_kwargs = diag_svc.diagnose.call_args
+    passed_ev = diag_kwargs.get("evidence") or diag_svc.diagnose.call_args.args[0]
+    assert passed_ev.evidence_id == "ev-step5-subset"
+    conn.close()
