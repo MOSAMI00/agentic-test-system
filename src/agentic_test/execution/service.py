@@ -1041,8 +1041,8 @@ class ExecutionService:
     def _create_filtered_source_snapshot(self) -> Path:
         """
         Creates a mode-0700 temporary copy of ``self._source_root`` in the system temp
-        directory (outside the repo), omitting only files matching ``.agentic_test.db*``
-        and preserving symlinks without dereferencing (DFR-WP-14 / row 37, Option A).
+        directory (outside the repo), omitting sensitive/runtime artifacts and preserving
+        symlinks without dereferencing (DFR-WP-14 / row 37, OD-DFR-EXCL).
         """
         import fnmatch
 
@@ -1052,24 +1052,48 @@ class ExecutionService:
         except OSError:
             pass
 
-        def _copy_dir(src_dir: Path, dst_dir: Path) -> None:
+        _case_insensitive = os.name == "nt"
+
+        def _norm(name: str) -> str:
+            return name.lower() if _case_insensitive else name
+
+        def _is_excluded_entry(name: str, is_dir: bool, at_root: bool) -> bool:
+            n = _norm(name)
+            if fnmatch.fnmatch(n, ".agentic_test.db*"):
+                return True
+            if is_dir:
+                if at_root and n in (".agentic_test", ".venv"):
+                    return True
+                if n == "__pycache__":
+                    return True
+                return False
+            # Files
+            if n.startswith(".env") and not n.endswith((".example", ".sample", ".template")):
+                return True
+            if n.endswith((".pem", ".key")) or n == ".netrc":
+                return True
+            return False
+
+        def _copy_dir(src_dir: Path, dst_dir: Path, at_root: bool) -> None:
             dst_dir.mkdir(parents=True, exist_ok=True)
             with os.scandir(src_dir) as it:
                 for entry in it:
                     name = entry.name
-                    if fnmatch.fnmatch(name, ".agentic_test.db*"):
+                    is_sym = entry.is_symlink()
+                    is_dir = False if is_sym else entry.is_dir(follow_symlinks=False)
+                    if _is_excluded_entry(name, is_dir=is_dir, at_root=at_root):
                         continue
                     src_p = src_dir / name
                     dst_p = dst_dir / name
-                    if entry.is_symlink():
+                    if is_sym:
                         os.symlink(os.readlink(src_p), dst_p)
-                    elif entry.is_dir(follow_symlinks=False):
-                        _copy_dir(src_p, dst_p)
+                    elif is_dir:
+                        _copy_dir(src_p, dst_p, at_root=False)
                     else:
                         shutil.copyfile(src_p, dst_p)
 
         try:
-            _copy_dir(self._source_root, snapshot_root)
+            _copy_dir(self._source_root, snapshot_root, at_root=True)
         except BaseException:
             shutil.rmtree(snapshot_root, ignore_errors=True)
             raise

@@ -1,0 +1,169 @@
+"""DFR-WP-14 P1 tests: snapshot exclusions (OD-DFR-EXCL, 2027-01-01)."""
+
+import os
+from pathlib import Path
+from typing import Dict, List, Optional
+
+import pytest
+
+from agentic_test.core.models import (
+    ExecutionPlan,
+    TestCandidate,
+    ValidationStatus,
+    WorkflowRoute,
+)
+from agentic_test.core.protocols.sandbox import ExecutionRawResult, SandboxConfig, SandboxManager
+from agentic_test.execution.service import ExecutionService
+
+
+class _SnapshotInspector(SandboxManager):
+    def __init__(self, *, fail_exec: bool = False) -> None:
+        self.fail_exec = fail_exec
+        self.mounted_sources: List[Path] = []
+        self.entries: List[List[str]] = []
+        self.symlink_preserved: Optional[bool] = None
+
+    def create_environment(self, config: SandboxConfig) -> str:
+        src = next(k for k, v in config.read_only_mounts.items() if v == "/workspace/src")
+        self.mounted_sources.append(src)
+        found: List[str] = []
+        for p in sorted(src.rglob("*")):
+            rel = p.relative_to(src).as_posix()
+            found.append(rel)
+            if p.name == "app_link.py":
+                self.symlink_preserved = p.is_symlink()
+        self.entries.append(found)
+        return "cid-excl"
+
+    def execute_command(
+        self, container_id: str, command: List[str], workdir: str = "/workspace"
+    ) -> ExecutionRawResult:
+        if self.fail_exec:
+            raise RuntimeError("exec-boom")
+        return ExecutionRawResult(
+            exit_code=0,
+            stdout="1 passed in 0.01s\n",
+            stderr="",
+            duration_sec=0.01,
+            timed_out=False,
+            oom_killed=False,
+        )
+
+    def cleanup(self, container_id: str) -> None:
+        pass
+
+    def copy_to_environment(self, container_id: str, host_path: Path, container_path: str) -> None:
+        pass
+
+    def copy_from_environment(self, container_id: str, container_path: str, host_path: Path) -> None:
+        pass
+
+    def get_environment_status(self, container_id: str) -> Dict[str, str]:
+        return {"status": "running"}
+
+
+def _build_fixture_repo(repo: Path) -> bool:
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "key_utils.py").write_text("def k(): return 1\n", encoding="utf-8")
+    (repo / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (repo / ".env.local").write_text("SECRET=2\n", encoding="utf-8")
+    (repo / ".env.example").write_text("SECRET=\n", encoding="utf-8")
+    (repo / "server.pem").write_text("pem", encoding="utf-8")
+    (repo / "private.key").write_text("key", encoding="utf-8")
+    (repo / ".netrc").write_text("netrc", encoding="utf-8")
+    (repo / ".agentic_test.db").write_text("db", encoding="utf-8")
+    (repo / ".agentic_test" / "runs" / "r1").mkdir(parents=True)
+    (repo / ".agentic_test" / "runs" / "r1" / "report.md").write_text("rep", encoding="utf-8")
+    (repo / ".venv" / "lib").mkdir(parents=True)
+    (repo / ".venv" / "lib" / "site.py").write_text("v", encoding="utf-8")
+    (repo / "__pycache__").mkdir()
+    (repo / "__pycache__" / "app.pyc").write_bytes(b"\x00")
+    (repo / "pkg" / "__pycache__").mkdir(parents=True)
+    (repo / "pkg" / "__pycache__" / "m.pyc").write_bytes(b"\x00")
+    (repo / "pkg" / ".env.secret").write_text("nested", encoding="utf-8")
+    (repo / "pkg" / "nested.key").write_text("nkey", encoding="utf-8")
+    (repo / "pkg" / "nested.pem").write_text("npem", encoding="utf-8")
+    (repo / "envs").mkdir()
+    (repo / "envs" / "dev.py").write_text("ENV='dev'\n", encoding="utf-8")
+    (repo / ".git").mkdir()
+    (repo / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_a.py").write_text("def test_a(): assert True\n", encoding="utf-8")
+    try:
+        os.symlink(repo / "app.py", repo / "app_link.py")
+        return True
+    except OSError:
+        return False
+
+
+def _plan_and_cand() -> tuple[ExecutionPlan, List[TestCandidate]]:
+    plan = ExecutionPlan(
+        plan_id="p-excl",
+        route=WorkflowRoute.ROUTE_TO_TEST_GENERATION,
+        existing_tests_to_run=(Path("tests/test_a.py"),),
+        rationale="excl",
+        decision_hash="dh-excl",
+    )
+    cand = TestCandidate(
+        candidate_id="c-excl",
+        run_id="r-excl",
+        target_symbol_name="x",
+        test_file_path=Path("tests/test_cand.py"),
+        candidate_code="def test_cand(): assert True\n",
+        validation_status=ValidationStatus.PASSED,
+    )
+    return plan, [cand]
+
+
+def test_dfr_wp14_exclusions_and_allowed_lookalikes(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    has_sym = _build_fixture_repo(repo)
+    sb = _SnapshotInspector()
+    svc = ExecutionService(sandbox_manager=sb, source_root=repo)
+    plan, cands = _plan_and_cand()
+    svc.execute(plan, cands)
+
+    assert len(sb.mounted_sources) == 1
+    assert not sb.mounted_sources[0].exists()
+    found = set(sb.entries[0])
+
+    # Excluded entries
+    for absent in (
+        ".env",
+        ".env.local",
+        "pkg/.env.secret",
+        "server.pem",
+        "private.key",
+        "pkg/nested.key",
+        "pkg/nested.pem",
+        ".netrc",
+        ".agentic_test.db",
+        ".agentic_test",
+        ".agentic_test/runs/r1/report.md",
+        ".venv",
+        ".venv/lib/site.py",
+        "__pycache__",
+        "pkg/__pycache__",
+    ):
+        assert absent not in found, f"Should be excluded: {absent}"
+
+    # Allowed look-alikes & .git/
+    for present in ("app.py", ".env.example", "key_utils.py", "envs/dev.py", ".git/config"):
+        assert present in found, f"Should be present: {present}"
+
+    if has_sym:
+        assert sb.symlink_preserved is True
+
+
+def test_dfr_wp14_exclusions_cleanup_on_exception(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _build_fixture_repo(repo)
+    sb = _SnapshotInspector(fail_exec=True)
+    svc = ExecutionService(sandbox_manager=sb, source_root=repo)
+    plan, cands = _plan_and_cand()
+    with pytest.raises(RuntimeError, match="exec-boom"):
+        svc.execute(plan, cands)
+    assert len(sb.mounted_sources) == 1
+    assert not sb.mounted_sources[0].exists()
