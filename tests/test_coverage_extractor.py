@@ -79,8 +79,8 @@ def test_parse_valid_coverage_json_file(tmp_path: Path) -> None:
     assert file_m.num_statements == 5
     assert file_m.line_coverage == 80.0
     assert file_m.branch_coverage == 100.0
-    assert file_m.executed_lines == [1, 2, 4, 6]
-    assert file_m.missing_line_numbers == [7]
+    assert file_m.executed_lines == (1, 2, 4, 6)
+    assert file_m.missing_line_numbers == (7,)
 
 
 def test_parse_valid_coverage_string_without_branches() -> None:

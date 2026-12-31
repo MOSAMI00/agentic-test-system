@@ -7,8 +7,9 @@ Iteration 1.5 Slice C.2.
 import json
 import math
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
-from pydantic import BaseModel, ConfigDict, Field
+from types import MappingProxyType
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator
 
 from agentic_test.core.models import BaselineCoverageMap, SymbolCoverageContexts
 
@@ -35,8 +36,8 @@ class FileCoverageMetrics(BaseModel):
     covered_branches: int = 0
     missing_branches: int = 0
     branch_coverage: float = 0.0
-    executed_lines: List[int] = Field(default_factory=list)
-    missing_line_numbers: List[int] = Field(default_factory=list)
+    executed_lines: Tuple[int, ...] = Field(default_factory=tuple)
+    missing_line_numbers: Tuple[int, ...] = Field(default_factory=tuple)
 
 
 class CoverageMetrics(BaseModel):
@@ -44,7 +45,7 @@ class CoverageMetrics(BaseModel):
     Aggregate coverage metrics and per-file telemetry breakdown parsed from coverage.json.
     Stage 3 Section 4.4.4.5.
     """
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
 
     line_coverage: Optional[float] = None
     branch_coverage: Optional[float] = None
@@ -55,9 +56,24 @@ class CoverageMetrics(BaseModel):
     num_branches: int = 0
     covered_branches: int = 0
     missing_branches: int = 0
-    files: Dict[str, FileCoverageMetrics] = Field(default_factory=dict)
+    files: Mapping[str, FileCoverageMetrics] = Field(default_factory=lambda: MappingProxyType({}))
     is_valid: bool = True
     error_message: Optional[str] = None
+
+    @field_validator("files", mode="after")
+    @classmethod
+    def _freeze_files_mapping(
+        cls, value: Mapping[str, FileCoverageMetrics]
+    ) -> Mapping[str, FileCoverageMetrics]:
+        if isinstance(value, MappingProxyType):
+            return value
+        return MappingProxyType(dict(value))
+
+    @field_serializer("files")
+    def _serialize_files(
+        self, value: Mapping[str, FileCoverageMetrics]
+    ) -> Dict[str, Any]:
+        return {k: v.model_dump() for k, v in value.items()}
 
 
 class CoverageExtractor:
@@ -345,8 +361,8 @@ class CoverageExtractor:
         line_coverage = cls._compute_percentage(covered_lines, num_statements)
         branch_coverage = cls._compute_percentage(covered_branches, num_branches)
 
-        executed_lines = [int(x) for x in file_data.get("executed_lines", []) if isinstance(x, (int, float))]
-        missing_line_numbers = [int(x) for x in file_data.get("missing_lines", []) if isinstance(x, (int, float))]
+        executed_lines = tuple(int(x) for x in file_data.get("executed_lines", []) if isinstance(x, (int, float)))
+        missing_line_numbers = tuple(int(x) for x in file_data.get("missing_lines", []) if isinstance(x, (int, float)))
 
         return FileCoverageMetrics(
             file_path=file_path,
