@@ -87,6 +87,17 @@ def _build_fixture_repo(repo: Path) -> bool:
     (repo / "envs" / "dev.py").write_text("ENV='dev'\n", encoding="utf-8")
     (repo / ".git").mkdir()
     (repo / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+    (repo / ".mypy_cache" / "3.12").mkdir(parents=True)
+    (repo / ".mypy_cache" / "3.12" / "cache.0.db").write_bytes(b"\x01")
+    (repo / ".pytest_cache" / "v").mkdir(parents=True)
+    (repo / ".pytest_cache" / "v" / "nodeids").write_text("[]", encoding="utf-8")
+    (repo / ".ruff_cache" / "0.1").mkdir(parents=True)
+    (repo / ".ruff_cache" / "0.1" / "idx").write_bytes(b"\x02")
+    (repo / ".coverage").write_bytes(b"cov")
+    (repo / ".coverage.host1").write_bytes(b"cov1")
+    (repo / "coverage_utils.py").write_text("def c(): return 1\n", encoding="utf-8")
+    (repo / "cache_tools").mkdir()
+    (repo / "cache_tools" / "mod.py").write_text("x = 1\n", encoding="utf-8")
     (repo / "tests").mkdir()
     (repo / "tests" / "test_a.py").write_text("def test_a(): assert True\n", encoding="utf-8")
     try:
@@ -145,11 +156,19 @@ def test_dfr_wp14_exclusions_and_allowed_lookalikes(tmp_path: Path) -> None:
         ".venv/lib/site.py",
         "__pycache__",
         "pkg/__pycache__",
+        ".mypy_cache",
+        ".mypy_cache/3.12/cache.0.db",
+        ".pytest_cache",
+        ".pytest_cache/v/nodeids",
+        ".ruff_cache",
+        ".ruff_cache/0.1/idx",
+        ".coverage",
+        ".coverage.host1",
     ):
         assert absent not in found, f"Should be excluded: {absent}"
 
     # Allowed look-alikes & .git/
-    for present in ("app.py", ".env.example", "key_utils.py", "envs/dev.py", ".git/config"):
+    for present in ("app.py", ".env.example", "key_utils.py", "envs/dev.py", ".git/config", "coverage_utils.py", "cache_tools/mod.py"):
         assert present in found, f"Should be present: {present}"
 
     if has_sym:

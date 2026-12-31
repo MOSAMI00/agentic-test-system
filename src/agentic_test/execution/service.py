@@ -1062,12 +1062,14 @@ class ExecutionService:
             if fnmatch.fnmatch(n, ".agentic_test.db*"):
                 return True
             if is_dir:
-                if at_root and n in (".agentic_test", ".venv"):
+                if at_root and n in (".agentic_test", ".venv", ".mypy_cache", ".pytest_cache", ".ruff_cache"):
                     return True
                 if n == "__pycache__":
                     return True
                 return False
             # Files
+            if at_root and (n == ".coverage" or n.startswith(".coverage.")):
+                return True
             if n.startswith(".env") and not n.endswith((".example", ".sample", ".template")):
                 return True
             if n.endswith((".pem", ".key")) or n == ".netrc":
