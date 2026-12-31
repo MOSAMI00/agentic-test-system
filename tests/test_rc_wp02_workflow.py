@@ -513,3 +513,89 @@ def test_wf03_i_engine_path_sends_planned_subset_evidence_to_diagnosis() -> None
     passed_ev = diag_kwargs.get("evidence") or diag_svc.diagnose.call_args.args[0]
     assert passed_ev.evidence_id == "ev-step5-subset"
     conn.close()
+
+
+def test_rcfix_a_timed_out_baseline_exit_zero_produces_diagnosis() -> None:
+    from agentic_test.core.models import FailureCategory, FailureDiagnosis, TriageEngine
+    from agentic_test.workflow.nodes import diagnose_failure_node
+
+    to_ev = _ev("ev-to-0", "r-to", cid=None, exit_code=0, timed_out=True)
+    st = WorkflowState(run_id="r-to", repo_path=Path("/repo"), baseline_evidence=to_ev)
+    assert route_after_validation(st) == "diagnose_failure_node"
+    diag_svc = MagicMock()
+    diag_svc.diagnose.return_value = FailureDiagnosis(
+        diagnosis_id="d-to",
+        evidence_id="ev-to-0",
+        canonical_category=FailureCategory.ENVIRONMENT_FAILURE,
+        confidence=0.9,
+        triage_engine=TriageEngine.DETERMINISTIC_RULE,
+        explanation="timed out",
+        is_application_bug=False,
+    )
+    out = diagnose_failure_node(st, diag_svc)
+    diag_svc.diagnose.assert_called_once()
+    assert len(out.diagnoses) == 1
+    assert out.diagnoses[0].evidence_id == "ev-to-0"
+
+
+def test_rcfix_b_normal_failed_exit_code_diagnosis_unchanged() -> None:
+    from agentic_test.core.models import FailureCategory, FailureDiagnosis, TriageEngine
+    from agentic_test.workflow.nodes import diagnose_failure_node
+
+    fail_ev = _ev("ev-fail-1", "r-fl", cid=None, exit_code=1, timed_out=False)
+    st = WorkflowState(run_id="r-fl", repo_path=Path("/repo"), baseline_evidence=fail_ev)
+    diag_svc = MagicMock()
+    diag_svc.diagnose.return_value = FailureDiagnosis(
+        diagnosis_id="d-fl",
+        evidence_id="ev-fail-1",
+        canonical_category=FailureCategory.APPLICATION_BUG,
+        confidence=0.8,
+        triage_engine=TriageEngine.DETERMINISTIC_RULE,
+        explanation="failed",
+        is_application_bug=True,
+    )
+    out = diagnose_failure_node(st, diag_svc)
+    diag_svc.diagnose.assert_called_once()
+    assert len(out.diagnoses) == 1
+
+
+def test_rcfix_c_step2_and_step5_baseline_evidence_ids_differ_same_run() -> None:
+    from agentic_test.core.models import BaselineCoverageMap
+
+    conn = get_connection(":memory:")
+    init_db(conn)
+    repo = SQLiteRepository(conn)
+    es = SQLiteEventStore(conn)
+
+    snap = _snap(existing_tests=(Path("tests/test_a.py"), Path("tests/test_legacy.py")))
+    plan = _plan(existing_tests_to_run=(Path("tests/test_a.py"),))
+    ev2 = _ev("ev-step2-id", "r-ids", cid=None, exit_code=0)
+    ev5 = _ev("ev-step5-id", "r-ids", cid=None, exit_code=0)
+    cov = BaselineCoverageMap(collection_failed=False, ignored_test_files=())
+
+    analysis = MagicMock()
+    analysis.analyze.return_value = snap
+    planner = MagicMock()
+    planner.plan.return_value = plan
+    gen = MagicMock()
+    gen.generate.return_value = [_cand("c-q", run_id="r-ids", status=ValidationStatus.QUARANTINED)]
+    val = MagicMock()
+    val.validate_candidates.return_value = [(_cand("c-q", run_id="r-ids", status=ValidationStatus.QUARANTINED), None)]
+    exec_svc = MagicMock()
+    exec_svc.capture_baseline_coverage.return_value = (cov, ev2)
+    exec_svc.execute_regression_baseline.return_value = ev5
+
+    engine = WorkflowEngine(
+        repository=repo,
+        event_store=es,
+        analysis_service=analysis,
+        planner=planner,
+        generation_service=gen,
+        validation_pipeline=val,
+        execution_service=exec_svc,
+    )
+    engine.run(WorkflowState(run_id="r-ids", repo_path=Path("/repo")))
+    rows = repo.get_run_evidence("r-ids", baseline_only=True)
+    ids = {r.evidence_id for r in rows}
+    assert ids == {"ev-step2-id", "ev-step5-id"}
+    conn.close()

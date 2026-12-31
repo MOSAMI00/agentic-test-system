@@ -238,7 +238,9 @@ def diagnose_failure_node(
     snapshot_contract_changes = (
         state.snapshot.contract_changes if state.snapshot and state.snapshot.contract_changes else ()
     )
-    if state.baseline_evidence is not None and state.baseline_evidence.exit_code != 0:
+    if state.baseline_evidence is not None and (
+        state.baseline_evidence.exit_code != 0 or state.baseline_evidence.timed_out
+    ):
         baseline_diff = (
             "\n".join(h.content for h in state.snapshot.diff_hunks)
             if state.snapshot and state.snapshot.diff_hunks
@@ -262,7 +264,7 @@ def diagnose_failure_node(
 
     # 2. Check candidate execution evidences for failures
     for ev in state.evidences:
-        if ev.exit_code != 0:
+        if ev.exit_code != 0 or ev.timed_out:
             cand = candidate_by_id.get(ev.candidate_id) if ev.candidate_id else None
             cand_code = cand.candidate_code if cand else None
             target_sym = cand.target_symbol_name if cand else None
