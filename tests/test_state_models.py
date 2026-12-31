@@ -865,3 +865,30 @@ def test_workflow_state_canonical_serialization_and_json_roundtrip() -> None:
     assert restored.evidences == (cand_ev,)
     assert restored.evidence == cand_ev
     assert restored.evidence.line_coverage_delta == 5.0
+
+
+def test_diff_hunk_rejects_negative_line_numbers() -> None:
+    """DI-WP-06 (R-07a / row 3): DiffHunk rejects negative line/count integers while allowing 0."""
+    valid = DiffHunk(
+        file_path=Path("a.py"),
+        old_start=0,
+        old_lines=0,
+        new_start=1,
+        new_lines=0,
+        change_type=ChangeType.ADDED,
+        content="",
+    )
+    assert valid.old_start == 0
+    for field in ("old_start", "old_lines", "new_start", "new_lines"):
+        kwargs = {
+            "file_path": Path("a.py"),
+            "old_start": 1,
+            "old_lines": 1,
+            "new_start": 1,
+            "new_lines": 1,
+            "change_type": ChangeType.MODIFIED,
+            "content": "",
+        }
+        kwargs[field] = -1
+        with pytest.raises(ValidationError):
+            DiffHunk(**kwargs)  # type: ignore[arg-type]

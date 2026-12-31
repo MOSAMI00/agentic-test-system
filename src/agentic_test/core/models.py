@@ -41,10 +41,10 @@ class DiffHunk(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     file_path: Path
-    old_start: int
-    old_lines: int
-    new_start: int
-    new_lines: int
+    old_start: int = Field(ge=0)
+    old_lines: int = Field(ge=0)
+    new_start: int = Field(ge=0)
+    new_lines: int = Field(ge=0)
     change_type: ChangeType
     content: str
     old_file_path: Optional[Path] = None

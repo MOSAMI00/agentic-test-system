@@ -39,6 +39,7 @@ class WorkflowState(BaseModel):
 
     # --- Populated during Test Generation & Multi-Gate Validation (UC-03, UC-04) ---
     candidates: Tuple[TestCandidate, ...] = Field(default_factory=tuple)
+    # Increment 2 placeholder (unused in Increment 1; retained for existing tests/checkpoints)
     generation_retry_count: int = 0
     max_generation_retries: int = 2
 
