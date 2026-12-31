@@ -454,6 +454,8 @@ class ExecutionService:
                 else self._cov_source
             )
         )
+        if not self._cov_source_explicit:
+            self._cov_source = cov_source
 
         scratch_dir: Optional[Path] = None
         integrity_verified = False

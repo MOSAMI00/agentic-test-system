@@ -138,17 +138,14 @@ def print_workflow_summary(
 
             status_text = f"[{status_style}]{cand.validation_status.value}[/{status_style}]"
 
-            if cand.quarantine_reason:
-                if cand.quarantine_reason == "EXHAUSTED_GENERATION_REPAIRS":
-                    reason_str = (
-                        "Gen Failed (Repairs Exhausted)"
-                        if not (cand.candidate_code and cand.candidate_code.strip())
-                        else "Repairs Exhausted"
-                    )
-                elif cand.quarantine_reason.startswith("CONTEXT_BUDGET_EXCEEDED"):
-                    reason_str = "Context Budget Exceeded"
-                else:
-                    reason_str = cand.quarantine_reason
+            if cand.quarantine_reason == "EXHAUSTED_GENERATION_REPAIRS":
+                reason_str = (
+                    "Gen Failed (Repairs Exhausted)"
+                    if not (cand.candidate_code and cand.candidate_code.strip())
+                    else "Repairs Exhausted"
+                )
+            elif cand.quarantine_reason and cand.quarantine_reason.startswith("CONTEXT_BUDGET_EXCEEDED"):
+                reason_str = "Context Budget Exceeded"
             elif cand.validation_status == ValidationStatus.REJECTED_SYNTAX:
                 reason_str = cand.quarantine_reason or "Gate 1 Syntax Violation"
             elif cand.validation_status == ValidationStatus.REJECTED_SECURITY:
@@ -160,6 +157,8 @@ def print_workflow_summary(
                     reason_str = cand.quarantine_reason
                 else:
                     reason_str = "Gate 3 Collection Failure"
+            elif cand.quarantine_reason:
+                reason_str = cand.quarantine_reason
             else:
                 reason_str = "-"
 

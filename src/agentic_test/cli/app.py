@@ -70,11 +70,11 @@ def _execute_new_run(
     base: Optional[str] = None,
 ) -> None:
     """Executes a new end-to-end test generation run."""
-    import os
-    if model:
-        os.environ["AGENTIC_TEST_LLM_MODEL"] = model
-
     resolved_repo = validate_repo_path(repo_path)
+
+    if max_targets < 1:
+        print_error(f"Invalid --max-targets value '{max_targets}': must be at least 1.")
+        raise typer.Exit(code=2)
 
     # A-01b: Validate explicit --base reference up front without falling back to HEAD
     if base is not None:
@@ -93,6 +93,7 @@ def _execute_new_run(
             db_path=db_path,
             repo_path=resolved_repo,
             offline=offline,
+            model=model,
         )
     except ConfigurationError as exc:
         print_error(str(exc))
@@ -100,43 +101,50 @@ def _execute_new_run(
 
     # Persist initial run record before emitting event to satisfy foreign key constraints
     conn = init_database(db_path)
-    repo = SQLiteRepository(conn)
-    event_store = SQLiteEventStore(conn)
-
-    repo.save_run(
-        run_id=run_id,
-        repo_path=resolved_repo,
-        current_commit="unknown",
-        base_commit="unknown",
-        branch_name="unknown",
-        final_status="INITIALIZED",
-    )
-    config_payload: Dict[str, Union[bool, int, str]] = {"offline": offline}
-    if bootstrap:
-        config_payload["bootstrap"] = True
-        config_payload["max_targets"] = max_targets
-    if base is not None:
-        config_payload["base"] = base
-
-    event_store.emit_event(
-        run_id=run_id,
-        event_type="CONFIG_MODE",
-        payload=config_payload,
-    )
-
-    initial_state = WorkflowState(
-        run_id=run_id,
-        repo_path=resolved_repo,
-        bootstrap=bootstrap,
-        max_targets=max_targets,
-        base_commit=base,
-    )
-
     try:
-        final_state = engine.run(initial_state)
-    except Exception as exc:
-        print_error(f"Workflow execution failed: {exc}")
-        raise typer.Exit(code=1)
+        repo = SQLiteRepository(conn)
+        event_store = SQLiteEventStore(conn)
+
+        repo.save_run(
+            run_id=run_id,
+            repo_path=resolved_repo,
+            current_commit="unknown",
+            base_commit="unknown",
+            branch_name="unknown",
+            final_status="INITIALIZED",
+        )
+        config_payload: Dict[str, Union[bool, int, str]] = {"offline": offline}
+        if bootstrap:
+            config_payload["bootstrap"] = True
+            config_payload["max_targets"] = max_targets
+        if base is not None:
+            config_payload["base"] = base
+        if model:
+            config_payload["model"] = model
+
+        event_store.emit_event(
+            run_id=run_id,
+            event_type="CONFIG_MODE",
+            payload=config_payload,
+        )
+
+        initial_state = WorkflowState(
+            run_id=run_id,
+            repo_path=resolved_repo,
+            bootstrap=bootstrap,
+            max_targets=max_targets,
+            base_commit=base,
+        )
+
+        try:
+            final_state = engine.run(initial_state)
+        except Exception as exc:
+            print_error(f"Workflow execution failed: {exc}")
+            raise typer.Exit(code=1)
+    finally:
+        conn.close()
+        if getattr(engine, "repository", None) is not None and hasattr(engine.repository, "close"):
+            engine.repository.close()
 
     print_workflow_summary(final_state)
 
@@ -153,60 +161,75 @@ def _execute_resume(run_id: str, db_path: Path, offline: bool = False) -> None:
 
     clean_run_id = run_id.strip()
     conn = init_database(db_path)
-    repo = SQLiteRepository(conn)
-    event_store = SQLiteEventStore(conn)
+    try:
+        repo = SQLiteRepository(conn)
+        event_store = SQLiteEventStore(conn)
 
-    checkpoint = repo.get_latest_checkpoint(clean_run_id)
-    if checkpoint is None:
-        print_error(f"No checkpoint found for run '{clean_run_id}'. Cannot resume.")
-        raise typer.Exit(code=2)
+        checkpoint = repo.get_latest_checkpoint(clean_run_id)
+        if checkpoint is None:
+            print_error(f"No checkpoint found for run '{clean_run_id}'. Cannot resume.")
+            raise typer.Exit(code=2)
 
-    print_recovery_header(clean_run_id, checkpoint)
+        print_recovery_header(clean_run_id, checkpoint)
 
-    # Validate terminal status before attempting engine initialization
-    run_record = repo.get_run(clean_run_id)
-    if run_record is not None and run_record.final_status in ("COMPLETED", "FAILED"):
-        print_error(
-            f"Cannot resume run '{clean_run_id}': run is already in terminal status '{run_record.final_status}'."
-        )
-        raise typer.Exit(code=2)
-    if checkpoint.step_index >= 7 or checkpoint.state.final_status in ("COMPLETED", "FAILED"):
-        print_error(
-            f"Cannot resume run '{clean_run_id}': latest checkpoint (step {checkpoint.step_index}) is terminal."
-        )
-        raise typer.Exit(code=2)
-
-    # Enforce mode consistency between run and resumption
-    mode_events = event_store.get_events(clean_run_id, event_type="CONFIG_MODE")
-    if mode_events:
-        orig_offline = bool(mode_events[0].payload.get("offline", False))
-        if orig_offline != offline:
+        # Validate terminal status before attempting engine initialization
+        run_record = repo.get_run(clean_run_id)
+        if run_record is not None and run_record.final_status in ("COMPLETED", "FAILED"):
             print_error(
-                f"Incompatible resume mode: Run '{clean_run_id}' was started with offline={orig_offline}, "
-                f"but resume requested offline={offline}."
+                f"Cannot resume run '{clean_run_id}': run is already in terminal status '{run_record.final_status}'."
+            )
+            raise typer.Exit(code=2)
+        eligible_invalid_snapshot = (
+            checkpoint.step_index < 7
+            and checkpoint.state.snapshot is not None
+            and not checkpoint.state.snapshot.is_valid
+        )
+        if checkpoint.step_index >= 7 or (
+            checkpoint.state.final_status in ("COMPLETED", "FAILED") and not eligible_invalid_snapshot
+        ):
+            print_error(
+                f"Cannot resume run '{clean_run_id}': latest checkpoint (step {checkpoint.step_index}) is terminal."
             )
             raise typer.Exit(code=2)
 
-    try:
-        engine = create_workflow_engine(
-            db_path=db_path,
-            repo_path=checkpoint.state.repo_path,
-            offline=offline,
-            repository=repo,
-            event_store=event_store,
-        )
-    except ConfigurationError as exc:
-        print_error(str(exc))
-        raise typer.Exit(code=2)
+        # Enforce mode consistency between run and resumption
+        saved_model: Optional[str] = None
+        mode_events = event_store.get_events(clean_run_id, event_type="CONFIG_MODE")
+        if mode_events:
+            orig_offline = bool(mode_events[0].payload.get("offline", False))
+            if orig_offline != offline:
+                print_error(
+                    f"Incompatible resume mode: Run '{clean_run_id}' was started with offline={orig_offline}, "
+                    f"but resume requested offline={offline}."
+                )
+                raise typer.Exit(code=2)
+            raw_model = mode_events[0].payload.get("model")
+            if isinstance(raw_model, str) and raw_model.strip():
+                saved_model = raw_model.strip()
 
-    try:
-        final_state = resume_run(run_id=clean_run_id, engine=engine)
-    except RecoveryError as exc:
-        print_error(str(exc))
-        raise typer.Exit(code=2)
-    except Exception as exc:
-        print_error(f"Workflow resumption failed: {exc}")
-        raise typer.Exit(code=1)
+        try:
+            engine = create_workflow_engine(
+                db_path=db_path,
+                repo_path=checkpoint.state.repo_path,
+                offline=offline,
+                repository=repo,
+                event_store=event_store,
+                model=saved_model,
+            )
+        except ConfigurationError as exc:
+            print_error(str(exc))
+            raise typer.Exit(code=2)
+
+        try:
+            final_state = resume_run(run_id=clean_run_id, engine=engine)
+        except RecoveryError as exc:
+            print_error(str(exc))
+            raise typer.Exit(code=2)
+        except Exception as exc:
+            print_error(f"Workflow resumption failed: {exc}")
+            raise typer.Exit(code=1)
+    finally:
+        conn.close()
 
     print_workflow_summary(final_state)
 
@@ -263,8 +286,16 @@ def run_command(
 ) -> None:
     """Executes a new pipeline run or resumes an interrupted run."""
     if resume is not None:
+        if repo is not None or bootstrap or base is not None or max_targets != 5:
+            print_error(
+                "Incompatible flags: --resume cannot be combined with --repo, --bootstrap, --base, or --max-targets."
+            )
+            raise typer.Exit(code=2)
         _execute_resume(run_id=resume, db_path=db, offline=offline)
     elif repo is not None:
+        if max_targets < 1:
+            print_error(f"Invalid --max-targets value '{max_targets}': must be at least 1.")
+            raise typer.Exit(code=2)
         _execute_new_run(
             repo_path=repo,
             db_path=db,

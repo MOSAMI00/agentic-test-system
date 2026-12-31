@@ -74,6 +74,7 @@ def default_create_workflow_engine(
     repo_path: Optional[Path] = None,
     *,
     offline: bool = False,
+    model: Optional[str] = None,
     repository: Optional[SQLiteRepository] = None,
     event_store: Optional[SQLiteEventStore] = None,
     analysis_service: Optional[AnalysisService] = None,
@@ -131,6 +132,10 @@ def default_create_workflow_engine(
             execution_service = ExecutionService(
                 sandbox_manager=mock_sandbox,
                 source_root=repo_path,
+                timeout_sec=settings.default_timeout_sec,
+                memory_limit=settings.memory_limit,
+                cpu_quota=settings.cpu_quota,
+                pids_limit=settings.pids_limit,
             )
         if diagnosis_service is None:
             diagnosis_service = DiagnosisService(
@@ -147,8 +152,9 @@ def default_create_workflow_engine(
             gemini_key = (
                 settings.gemini_api_key.get_secret_value()
                 if settings.gemini_api_key is not None
-                else os.environ.get("GEMINI_API_KEY")
+                else (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
             )
+            generic_key = os.environ.get("AGENTIC_TEST_API_KEY")
             anthropic_key = (
                 settings.anthropic_api_key.get_secret_value()
                 if settings.anthropic_api_key is not None
@@ -161,7 +167,8 @@ def default_create_workflow_engine(
             )
 
             configured_model = (
-                settings.llm_model
+                model
+                or settings.llm_model
                 or os.environ.get("AGENTIC_TEST_LLM_MODEL")
                 or os.environ.get("LLM_MODEL")
             )
@@ -178,22 +185,23 @@ def default_create_workflow_engine(
 
             m = configured_model.lower()
             if m.startswith("openrouter/") or "openrouter" in m:
-                has_api_key = bool(openrouter_key)
-                selected_key = openrouter_key
+                selected_key = openrouter_key or generic_key
+                has_api_key = bool(selected_key)
             elif m.startswith("gemini/") or "gemini" in m:
-                has_api_key = bool(gemini_key)
-                selected_key = gemini_key
+                selected_key = gemini_key or generic_key
+                has_api_key = bool(selected_key)
             elif m.startswith("anthropic/") or "claude" in m:
-                has_api_key = bool(anthropic_key)
-                selected_key = anthropic_key
+                selected_key = anthropic_key or generic_key
+                has_api_key = bool(selected_key)
             else:
-                has_api_key = bool(openai_key)
-                selected_key = openai_key
+                selected_key = openai_key or generic_key
+                has_api_key = bool(selected_key)
 
             if not has_api_key:
                 raise ConfigurationError(
                     f"Live LLM service unavailable: API key not configured for model '{configured_model}'. "
-                    "Configure OPENROUTER_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, or run with --offline for local deterministic execution."
+                    "Configure AGENTIC_TEST_API_KEY, OPENROUTER_API_KEY, GEMINI_API_KEY, GOOGLE_API_KEY, "
+                    "OPENAI_API_KEY, or run with --offline for local deterministic execution."
                 )
             from agentic_test.generation.litellm_service import LiteLLMService
 
@@ -252,6 +260,10 @@ def default_create_workflow_engine(
             execution_service = ExecutionService(
                 sandbox_manager=docker_mgr,
                 source_root=repo_path,
+                timeout_sec=settings.default_timeout_sec,
+                memory_limit=settings.memory_limit,
+                cpu_quota=settings.cpu_quota,
+                pids_limit=settings.pids_limit,
             )
 
         if diagnosis_service is None:
