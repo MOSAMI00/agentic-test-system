@@ -88,7 +88,7 @@ class SQLiteRepository:
 
     @contextmanager
     def transaction(self) -> Iterator[None]:
-        """Groups repository and shared-connection event-store writes atomically (DI-WP-10)."""
+        """Groups repository and shared-connection event-store writes atomically (DFR-WP-10)."""
         self._tx_depth += 1
         try:
             yield

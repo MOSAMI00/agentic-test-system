@@ -733,7 +733,7 @@ def test_synthetic_source_fixture_with_real_body() -> None:
 
 
 def test_honors_retry_after_header_capped() -> None:
-    """DI-WP-04 (row 23): honor numeric Retry-After header capped at BACKOFF_CAP_SECONDS."""
+    """DFR-WP-04 (row 23): honor numeric Retry-After header capped at BACKOFF_CAP_SECONDS."""
     sleeps: list[float] = []
     service = LiteLLMService(
         api_key=SecretStr("sk-dummy"),

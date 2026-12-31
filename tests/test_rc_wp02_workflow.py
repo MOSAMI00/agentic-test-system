@@ -602,7 +602,7 @@ def test_rcfix_c_step2_and_step5_baseline_evidence_ids_differ_same_run() -> None
 
 
 def test_edges_norm_dotdot_and_case(monkeypatch: pytest.MonkeyPatch) -> None:
-    """DI-WP-08 (row 42b): collapse '..' segments and lowercase on Windows in can_reuse_baseline_evidence."""
+    """DFR-WP-08 (row 42b): collapse '..' segments and lowercase on Windows in can_reuse_baseline_evidence."""
     import os
     from agentic_test.core.models import BaselineCoverageMap
     from agentic_test.workflow.edges import can_reuse_baseline_evidence
@@ -624,7 +624,7 @@ def test_edges_norm_dotdot_and_case(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_engine_rejects_duplicate_baseline_evidence_id() -> None:
-    """DI-WP-08 (row 42c): reject candidate evidence reusing baseline_evidence.evidence_id."""
+    """DFR-WP-08 (row 42c): reject candidate evidence reusing baseline_evidence.evidence_id."""
     conn = get_connection(":memory:")
     init_db(conn)
     repo = SQLiteRepository(conn)

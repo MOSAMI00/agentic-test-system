@@ -56,7 +56,7 @@ class AnalysisService:
         :param git_service: Optional GitService adapter.
         :param analyzer: Optional CodeAnalyzer adapter (defaults to PythonASTAnalyzer).
         :param test_discovery: Optional TestDiscovery service.
-        :param include_dependencies: Opt-in flag to populate SymbolContract.dependencies (DI-WP-11).
+        :param include_dependencies: Opt-in flag to populate SymbolContract.dependencies (DFR-WP-11).
         """
         self._git_service = git_service
         self._analyzer = analyzer

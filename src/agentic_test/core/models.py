@@ -76,7 +76,7 @@ class SymbolContract(BaseModel):
     )
     symbol_id: str = Field(
         default="",
-        description="Optional deterministic line-independent symbol identifier (DI-WP-11 / R-08a).",
+        description="Optional deterministic line-independent symbol identifier (DFR-WP-11 / R-08a).",
     )
 
 

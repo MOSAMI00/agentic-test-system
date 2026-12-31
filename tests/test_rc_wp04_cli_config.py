@@ -336,13 +336,13 @@ def test_wf04_cli_resume_allows_early_invalid_snapshot_checkpoint(tmp_path: Path
 
 
 def test_factory_forwards_layout_and_image_tag(tmp_path: Path) -> None:
-    """DI-WP-02 (DEF-EX-02 / row 25): forward project_layout and image_tag to ExecutionService."""
+    """DFR-WP-02 (DEF-EX-02 / row 25): forward project_layout and image_tag to ExecutionService."""
     from agentic_test.core.models import ProjectLayout
     from agentic_test.cli.service_factory import default_create_workflow_engine
 
     repo = _make_repo(tmp_path)
     layout = ProjectLayout(source_roots=(Path("lib"),), layout_kind="custom")
-    db = tmp_path / "di_wp02.db"
+    db = tmp_path / "dfr_wp02.db"
     engine = default_create_workflow_engine(
         db_path=db,
         repo_path=repo,

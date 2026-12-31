@@ -331,7 +331,7 @@ class WorkflowEngine:
                 # Invoke the node wrapper
                 state = self._dispatch_node(current_node, state)
 
-                # Persist intermediate entities, event, and checkpoint atomically (DI-WP-10)
+                # Persist intermediate entities, event, and checkpoint atomically (DFR-WP-10)
                 with self.repository.transaction():
                     self._persist_node_artifacts(current_node, state)
 

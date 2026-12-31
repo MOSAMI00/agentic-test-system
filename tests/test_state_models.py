@@ -868,7 +868,7 @@ def test_workflow_state_canonical_serialization_and_json_roundtrip() -> None:
 
 
 def test_diff_hunk_rejects_negative_line_numbers() -> None:
-    """DI-WP-06 (R-07a / row 3): DiffHunk rejects negative line/count integers while allowing 0."""
+    """DFR-WP-06 (R-07a / row 3): DiffHunk rejects negative line/count integers while allowing 0."""
     valid = DiffHunk(
         file_path=Path("a.py"),
         old_start=0,
