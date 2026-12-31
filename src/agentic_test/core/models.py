@@ -230,6 +230,10 @@ class BaselineCoverageMap(BaseModel):
     exit_code: int = 0
     collection_failed: bool = False
     ignored_test_files: Tuple[Path, ...] = Field(default_factory=tuple)
+    source_tree_hash: str = Field(
+        default="",
+        description="Optional source-tree revision hash for staleness checks (DFR-WP-13 / row 16f).",
+    )
 
 
 class WorkflowRoute(str, Enum):
