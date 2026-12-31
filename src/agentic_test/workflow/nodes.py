@@ -144,6 +144,33 @@ def validate_candidates_node(
     return state.model_copy(update={"candidates": updated_candidates})
 
 
+def _can_reuse_baseline_evidence(state: WorkflowState) -> bool:
+    """
+    WF-01 (OD-RC-02 = A): reuse pre-planning baseline_evidence only when:
+    1. baseline_evidence is present,
+    2. state.baseline_coverage is not None and not collection_failed, and
+    3. snapshot existing_test_files minus ignored_test_files equals
+       plan.existing_tests_to_run (normalized POSIX relative paths).
+    """
+    if state.baseline_evidence is None or state.plan is None:
+        return False
+    if state.baseline_coverage is None or state.baseline_coverage.collection_failed:
+        return False
+    if state.snapshot is None:
+        return False
+
+    def _norm(p: Path) -> str:
+        s = p.as_posix().replace("\\", "/")
+        while s.startswith("./"):
+            s = s[2:]
+        return s
+
+    ignored = {_norm(p) for p in state.baseline_coverage.ignored_test_files}
+    executed = {_norm(p) for p in state.snapshot.existing_test_files} - ignored
+    planned = {_norm(p) for p in state.plan.existing_tests_to_run}
+    return executed == planned
+
+
 def execute_sandbox_node(
     state: WorkflowState,
     execution_service: ExecutionService,
@@ -159,7 +186,7 @@ def execute_sandbox_node(
         raise ValueError("ExecutionPlan is required for execute_sandbox_node")
 
     baseline_evidence: Optional[ExecutionEvidence] = state.baseline_evidence
-    if baseline_evidence is None and state.plan.existing_tests_to_run:
+    if state.plan.existing_tests_to_run and not _can_reuse_baseline_evidence(state):
         baseline_evidence = execution_service.execute_regression_baseline(
             plan=state.plan,
             run_id=state.run_id,

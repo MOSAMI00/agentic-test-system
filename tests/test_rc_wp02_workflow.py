@@ -291,3 +291,99 @@ def test_def_ge01_forwards_layout_and_existing_tests() -> None:
     _, kwargs = gen.generate.call_args
     assert kwargs["project_layout"] == snap.project_layout
     assert kwargs["existing_test_files"] == snap.existing_test_files
+
+
+def test_wf01_a_reruns_when_planned_subset_differs_from_executed_set() -> None:
+    from agentic_test.core.models import BaselineCoverageMap
+    from agentic_test.workflow.nodes import execute_sandbox_node
+
+    snap = _snap(existing_tests=(Path("tests/test_a.py"), Path("tests/test_b.py")))
+    plan = _plan(existing_tests_to_run=(Path("tests/test_a.py"),))
+    pre_ev = _ev("ev-pre", "run-wf01a", cid=None, exit_code=1, stdout="test_b failed")
+    subset_ev = _ev("ev-sub", "run-wf01a", cid=None, exit_code=0, stdout="test_a passed")
+    cov = BaselineCoverageMap(collection_failed=False, ignored_test_files=())
+    st = WorkflowState(
+        run_id="run-wf01a",
+        repo_path=Path("/repo"),
+        snapshot=snap,
+        plan=plan,
+        baseline_coverage=cov,
+        baseline_evidence=pre_ev,
+    )
+    exec_svc = MagicMock()
+    exec_svc.execute_regression_baseline.return_value = subset_ev
+    new_st = execute_sandbox_node(st, exec_svc)
+    exec_svc.execute_regression_baseline.assert_called_once_with(plan=plan, run_id="run-wf01a")
+    assert new_st.baseline_evidence == subset_ev
+
+
+def test_wf01_b_reuses_baseline_on_exact_match_and_successful_collection() -> None:
+    from agentic_test.core.models import BaselineCoverageMap
+    from agentic_test.workflow.nodes import execute_sandbox_node
+
+    snap = _snap(existing_tests=(Path("tests/test_a.py"), Path("tests/test_ignored.py")))
+    plan = _plan(existing_tests_to_run=(Path("tests/test_a.py"),))
+    pre_ev = _ev("ev-pre", "run-wf01b", cid=None, exit_code=0)
+    cov = BaselineCoverageMap(collection_failed=False, ignored_test_files=(Path("tests/test_ignored.py"),))
+    st = WorkflowState(
+        run_id="run-wf01b",
+        repo_path=Path("/repo"),
+        snapshot=snap,
+        plan=plan,
+        baseline_coverage=cov,
+        baseline_evidence=pre_ev,
+    )
+    exec_svc = MagicMock()
+    new_st = execute_sandbox_node(st, exec_svc)
+    exec_svc.execute_regression_baseline.assert_not_called()
+    assert new_st.baseline_evidence == pre_ev
+
+
+def test_wf01_c_reruns_when_pre_planning_collection_failed() -> None:
+    from agentic_test.core.models import BaselineCoverageMap
+    from agentic_test.workflow.nodes import execute_sandbox_node
+
+    snap = _snap(existing_tests=(Path("tests/test_a.py"),))
+    plan = _plan(existing_tests_to_run=(Path("tests/test_a.py"),))
+    pre_ev = _ev("ev-pre", "run-wf01c", cid=None, exit_code=2, stdout="collection error")
+    subset_ev = _ev("ev-sub", "run-wf01c", cid=None, exit_code=0)
+    cov = BaselineCoverageMap(collection_failed=True, ignored_test_files=())
+    st = WorkflowState(
+        run_id="run-wf01c",
+        repo_path=Path("/repo"),
+        snapshot=snap,
+        plan=plan,
+        baseline_coverage=cov,
+        baseline_evidence=pre_ev,
+    )
+    exec_svc = MagicMock()
+    exec_svc.execute_regression_baseline.return_value = subset_ev
+    new_st = execute_sandbox_node(st, exec_svc)
+    exec_svc.execute_regression_baseline.assert_called_once_with(plan=plan, run_id="run-wf01c")
+    assert new_st.baseline_evidence == subset_ev
+
+
+def test_wf01_d_unrelated_legacy_failure_not_attributed_to_edited_symbol() -> None:
+    from agentic_test.core.models import BaselineCoverageMap
+    from agentic_test.workflow.nodes import diagnose_failure_node, execute_sandbox_node
+
+    snap = _snap(existing_tests=(Path("tests/test_edited.py"), Path("tests/test_legacy_broken.py")))
+    plan = _plan(existing_tests_to_run=(Path("tests/test_edited.py"),))
+    full_suite_ev = _ev("ev-full", "run-wf01d", cid=None, exit_code=1, stdout="test_legacy_broken failed")
+    subset_ev = _ev("ev-subset", "run-wf01d", cid=None, exit_code=0, stdout="test_edited passed")
+    cov = BaselineCoverageMap(collection_failed=False, ignored_test_files=())
+    st = WorkflowState(
+        run_id="run-wf01d",
+        repo_path=Path("/repo"),
+        snapshot=snap,
+        plan=plan,
+        baseline_coverage=cov,
+        baseline_evidence=full_suite_ev,
+    )
+    exec_svc = MagicMock()
+    exec_svc.execute_regression_baseline.return_value = subset_ev
+    after_exec = execute_sandbox_node(st, exec_svc)
+    assert after_exec.baseline_evidence == subset_ev
+    diag_svc = MagicMock()
+    diagnose_failure_node(after_exec, diag_svc)
+    diag_svc.diagnose.assert_not_called()
