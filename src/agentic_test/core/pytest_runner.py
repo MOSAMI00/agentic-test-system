@@ -400,7 +400,7 @@ class PytestRunner:
         if exit_code == 2:
             return "Execution interrupted by user or signal, or collection interrupted"
         if exit_code == 4:
-            return "pytest command-line usage error"
+            return "pytest command-line usage error, or conftest/plugin loading failure"
         if exit_code == 5:
             return "No tests were collected"
         if exit_code == 0:
