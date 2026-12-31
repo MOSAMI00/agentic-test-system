@@ -192,23 +192,38 @@ def default_create_workflow_engine(
             m = configured_model.lower()
             if m.startswith("openrouter/") or "openrouter" in m:
                 selected_key = openrouter_key or generic_key
+                checked_vars = "OPENROUTER_API_KEY, AGENTIC_TEST_OPENROUTER_API_KEY, AGENTIC_TEST_API_KEY"
                 has_api_key = bool(selected_key)
             elif m.startswith("gemini/") or "gemini" in m:
                 selected_key = gemini_key or generic_key
+                checked_vars = "GEMINI_API_KEY, GOOGLE_API_KEY, AGENTIC_TEST_API_KEY"
                 has_api_key = bool(selected_key)
             elif m.startswith("anthropic/") or "claude" in m:
                 selected_key = anthropic_key or generic_key
+                checked_vars = "ANTHROPIC_API_KEY, AGENTIC_TEST_API_KEY"
                 has_api_key = bool(selected_key)
             else:
                 selected_key = openai_key or generic_key
+                checked_vars = "OPENAI_API_KEY, AGENTIC_TEST_API_KEY"
                 has_api_key = bool(selected_key)
 
             if not has_api_key:
-                raise ConfigurationError(
+                msg = (
                     f"Live LLM service unavailable: API key not configured for model '{configured_model}'. "
-                    "Configure AGENTIC_TEST_API_KEY, OPENROUTER_API_KEY, GEMINI_API_KEY, GOOGLE_API_KEY, "
-                    "OPENAI_API_KEY, or run with --offline for local deterministic execution."
+                    f"Checked environment variables: {checked_vars}. "
                 )
+                if configured_model == "openrouter/deepseek/deepseek-v4-flash":
+                    msg += (
+                        "The default model requires OPENROUTER_API_KEY "
+                        "(or AGENTIC_TEST_OPENROUTER_API_KEY / AGENTIC_TEST_API_KEY). "
+                    )
+                if gemini_key and not (openrouter_key or openai_key or anthropic_key or generic_key):
+                    msg += "Note: GEMINI_API_KEY is the only provider key present. "
+                msg += (
+                    "Fix by either setting the required key or passing --model with a model whose provider key is set "
+                    "(or run with --offline for local deterministic execution)."
+                )
+                raise ConfigurationError(msg)
             from agentic_test.generation.litellm_service import LiteLLMService, RunBudgetTracker
 
             shared_budget = RunBudgetTracker(max_requests=20)

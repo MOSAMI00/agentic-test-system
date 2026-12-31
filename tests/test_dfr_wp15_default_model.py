@@ -97,3 +97,37 @@ def test_dfr_wp15_missing_openrouter_key_fails_live_not_offline(
         offline=True,
     )
     assert offline_engine is not None
+
+
+def test_dfr_wp15_gemini_only_error_message_no_secret_leak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """OD-DFR-KEYMSG (AUD-01): clear message when only GEMINI_API_KEY is present."""
+    _clear_env(monkeypatch)
+    fake_secret = "AIzaSyFakeSecretValueForTesting1234567890"
+    monkeypatch.setenv("GEMINI_API_KEY", fake_secret)
+    fake_val, fake_exec = _fake_services()
+    with pytest.raises(ConfigurationError) as exc_info:
+        default_create_workflow_engine(
+            db_path=tmp_path / "gemini_only.db",
+            repo_path=tmp_path,
+            offline=False,
+            validation_pipeline=fake_val,
+            execution_service=fake_exec,
+        )
+    msg = str(exc_info.value)
+    assert "openrouter/deepseek/deepseek-v4-flash" in msg
+    assert "OPENROUTER_API_KEY" in msg
+    assert "AGENTIC_TEST_OPENROUTER_API_KEY" in msg
+    assert "AGENTIC_TEST_API_KEY" in msg
+    assert "GEMINI_API_KEY" in msg
+    assert "--model" in msg
+    assert fake_secret not in msg
+
+    # Offline mode still needs no key
+    offline_engine = default_create_workflow_engine(
+        db_path=tmp_path / "gemini_off.db",
+        repo_path=tmp_path,
+        offline=True,
+    )
+    assert offline_engine is not None
