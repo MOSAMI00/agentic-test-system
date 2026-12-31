@@ -9,6 +9,7 @@ Persists runnable test candidates and run-scoped execution summary reports under
 
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
 from typing import Dict, List, Optional, Tuple
@@ -20,10 +21,62 @@ from agentic_test.core.models import (
     TestCandidate,
     ValidationStatus,
 )
+from agentic_test.core.redaction import mask_secrets
+from agentic_test.core.staging import format_candidate_artifact
 from agentic_test.core.state import WorkflowState
 
 
 ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+_SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _validate_run_id(run_id: str) -> str:
+    """Validates run_id as a single safe path segment without traversal."""
+    if not run_id or not _SAFE_RUN_ID_RE.match(run_id) or ".." in run_id:
+        raise ValueError(f"Invalid run_id for artifact export: {run_id!r}")
+    return run_id
+
+
+def _assert_contained_no_symlink(target: Path, base_dir: Path) -> Path:
+    """Ensures no unresolved component inside base_dir is a symlink and target resolves within base_dir."""
+    base_resolved = base_dir.resolve()
+    curr = target
+    while True:
+        if os.path.islink(curr):
+            raise ValueError(f"Refusing artifact export through symlink containment boundary: {curr}")
+        if curr == base_dir:
+            break
+        if curr.parent == curr:
+            break
+        curr = curr.parent
+    resolved = target.resolve()
+    try:
+        resolved.relative_to(base_resolved)
+    except ValueError as exc:
+        raise ValueError(f"Artifact path escapes containment boundary: {target}") from exc
+    return resolved
+
+
+def _escape_md_cell(text: Optional[str]) -> str:
+    """Sanitizes dynamic text for safe Markdown table rendering."""
+    if not text:
+        return "-"
+    cleaned = mask_secrets(strip_ansi(text))
+    cleaned = cleaned.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+    cleaned = cleaned.replace("|", "\\|")
+    return cleaned
+
+
+def _fence_for_text(text: str) -> str:
+    """Returns a backtick fence strictly longer than any backtick run inside text."""
+    runs = [len(m.group(0)) for m in re.finditer(r"`+", text)]
+    length = max(3, (max(runs) + 1) if runs else 3)
+    return "`" * length
+
+
+def _is_timed_out(ev: ExecutionEvidence) -> bool:
+    """Unified timeout predicate covering both timed_out flag and exit_code 124."""
+    return bool(ev.timed_out or ev.exit_code == 124)
 
 
 def strip_ansi(text: Optional[str]) -> str:
@@ -55,9 +108,11 @@ def export_run_artifacts(state: WorkflowState) -> Optional[Path]:
     except Exception:
         return None
 
-    run_id = state.run_id
+    run_id = _validate_run_id(state.run_id)
     agentic_root = repo_root / ".agentic_test"
-    run_dir = agentic_root / "runs" / run_id
+    runs_root = agentic_root / "runs"
+    run_dir = runs_root / run_id
+    _assert_contained_no_symlink(run_dir, runs_root)
     candidates_dir = run_dir / "candidates"
     quarantine_dir = run_dir / "quarantine"
 
@@ -70,23 +125,33 @@ def export_run_artifacts(state: WorkflowState) -> Optional[Path]:
     for candidate in state.candidates:
         if candidate.candidate_code and candidate.candidate_code.strip():
             clean_target = sanitize_identifier(candidate.target_symbol_name)
+            clean_cand_id = sanitize_identifier(candidate.candidate_id) or "candidate"
+            if candidate.candidate_id and all(ch.isalnum() or ch in "_-" for ch in candidate.candidate_id):
+                cand_part = candidate.candidate_id
+            else:
+                cand_part = clean_cand_id
             file_content = _assemble_candidate_file(candidate, run_id)
 
             if candidate.validation_status == ValidationStatus.PASSED:
+                _assert_contained_no_symlink(candidates_dir, runs_root)
                 candidates_dir.mkdir(parents=True, exist_ok=True)
-                file_name = f"test_{clean_target}_{candidate.candidate_id}.py"
+                file_name = f"test_{clean_target}_{cand_part}.py"
                 file_path = candidates_dir / file_name
+                _assert_contained_no_symlink(file_path, runs_root)
                 file_path.write_text(file_content, encoding="utf-8")
                 passed_files.append((f"candidates/{file_name}", file_path, candidate))
             else:
+                _assert_contained_no_symlink(quarantine_dir, runs_root)
                 quarantine_dir.mkdir(parents=True, exist_ok=True)
-                file_name = f"quarantined_{clean_target}_{candidate.candidate_id}.py.txt"
+                file_name = f"quarantined_{clean_target}_{cand_part}.py.txt"
                 file_path = quarantine_dir / file_name
+                _assert_contained_no_symlink(file_path, runs_root)
                 file_path.write_text(file_content, encoding="utf-8")
                 quarantined_files.append((f"quarantine/{file_name}", file_path, candidate))
 
     # 2. Generate and write report.md
     report_path = run_dir / "report.md"
+    _assert_contained_no_symlink(report_path, runs_root)
     report_content = _generate_report_markdown(state, passed_files, quarantined_files)
     run_dir.mkdir(parents=True, exist_ok=True)
     report_path.write_text(report_content, encoding="utf-8")
@@ -99,17 +164,21 @@ def _assemble_candidate_file(candidate: TestCandidate, run_id: str) -> str:
     header = [
         '"""',
         "Auto-generated unit test candidate by Agentic Test Generation System.",
-        f"Run ID:            {run_id}",
-        f"Candidate ID:      {candidate.candidate_id}",
-        f"Target Symbol:     {candidate.target_symbol_name}",
+        f"Run ID:            {mask_secrets(strip_ansi(run_id))}",
+        f"Candidate ID:      {mask_secrets(strip_ansi(candidate.candidate_id))}",
+        f"Target Symbol:     {mask_secrets(strip_ansi(candidate.target_symbol_name))}",
         f"Validation Status: {candidate.validation_status.value}",
     ]
     if candidate.quarantine_reason:
-        header.append(f"Quarantine Reason: {candidate.quarantine_reason}")
+        header.append(f"Quarantine Reason: {mask_secrets(strip_ansi(candidate.quarantine_reason))}")
     if candidate.validation_status != ValidationStatus.PASSED:
         header.append("WARNING: This candidate was quarantined/rejected from execution.")
         header.append("Saved as a non-executable artifact (.py.txt) for manual audit only.")
     header.append('"""\n')
+
+    if candidate.validation_status == ValidationStatus.PASSED:
+        body = format_candidate_artifact(candidate)
+        return "\n".join(header) + "\n" + body
 
     parts = ["\n".join(header)]
 
@@ -122,33 +191,24 @@ def _assemble_candidate_file(candidate: TestCandidate, run_id: str) -> str:
 
 def _format_evidence_snippet(title: str, ev: ExecutionEvidence) -> List[str]:
     """Formats traceback, stderr, or stdout code fence snippets for a failed execution evidence."""
-    to_str = " (TIMED OUT)" if (ev.timed_out or ev.exit_code == 124) else ""
+    to_str = " (TIMED OUT)" if _is_timed_out(ev) else ""
     snippet_lines = [
-        f"#### {title} (Exit Code: `{ev.exit_code}`{to_str}, Duration: `{ev.duration_sec:.2f}s`)",
+        f"#### {mask_secrets(strip_ansi(title))} (Exit Code: `{ev.exit_code}`{to_str}, Duration: `{ev.duration_sec:.2f}s`)",
         "",
     ]
+    body = ""
     if ev.traceback:
-        clean_tb = strip_ansi(ev.traceback).strip()
-        snippet_lines.extend([
-            "```text",
-            clean_tb,
-            "```",
-            "",
-        ])
+        body = mask_secrets(strip_ansi(ev.traceback)).strip()
     elif ev.stderr:
-        clean_err = strip_ansi(ev.stderr).strip()
-        snippet_lines.extend([
-            "```text",
-            clean_err,
-            "```",
-            "",
-        ])
+        body = mask_secrets(strip_ansi(ev.stderr)).strip()
     elif ev.stdout:
-        clean_out = strip_ansi(ev.stdout).strip()[:1000]
+        body = mask_secrets(strip_ansi(ev.stdout)).strip()[:1000]
+    if body:
+        fence = _fence_for_text(body)
         snippet_lines.extend([
-            "```text",
-            clean_out,
-            "```",
+            f"{fence}text",
+            body,
+            fence,
             "",
         ])
     return snippet_lines
@@ -210,7 +270,7 @@ def _generate_report_markdown(
             if ev is not None:
                 status_parts.append(f"Exit Code: `{ev.exit_code}`")
                 status_parts.append(f"Duration: `{ev.duration_sec:.2f}s`")
-                if ev.timed_out or ev.exit_code == 124:
+                if _is_timed_out(ev):
                     status_parts.append("**TIMED OUT**")
             else:
                 status_parts.append("Status: " + c.validation_status.value)
@@ -229,7 +289,7 @@ def _generate_report_markdown(
             "The following candidate files were rejected during generation or validation gates and are preserved for audit with a non-executable `.py.txt` extension to prevent accidental test collection:"
         )
         for rel_link, fp, c in quarantined_files:
-            reason = c.quarantine_reason or "Validation rejected"
+            reason = mask_secrets(strip_ansi(c.quarantine_reason)) if c.quarantine_reason else "Validation rejected"
             lines.append(f"- [`{rel_link}`](./{rel_link}) — Target: `{c.target_symbol_name}` (Status: `{c.validation_status.value}`, Reason: {reason})")
     else:
         lines.append("No candidate files were quarantined.")
@@ -250,7 +310,7 @@ def _generate_report_markdown(
         errors_found = True
         lines.extend([
             "> [!CAUTION]",
-            f"> **Pipeline Execution Error**: {strip_ansi(state.error_message)}",
+            f"> **Pipeline Execution Error**: {mask_secrets(strip_ansi(state.error_message))}",
             "",
         ])
 
@@ -262,7 +322,7 @@ def _generate_report_markdown(
             "> **Source Syntax Errors Detected in Target Repository**:",
         ])
         for err in state.snapshot.syntax_errors:
-            lines.append(f"> - `{strip_ansi(err)}`")
+            lines.append(f"> - `{mask_secrets(strip_ansi(err))}`")
         lines.append("")
 
     # C. Application Defect Alert (Critical)
@@ -276,7 +336,7 @@ def _generate_report_markdown(
             "",
         ])
         for bug in app_bugs:
-            lines.append(f"> - **Diagnosis `{bug.diagnosis_id}`** (Evidence `{bug.evidence_id}`): {strip_ansi(bug.explanation)}")
+            lines.append(f"> - **Diagnosis `{bug.diagnosis_id}`** (Evidence `{bug.evidence_id}`): {mask_secrets(strip_ansi(bug.explanation))}")
         lines.append("")
 
     # D. Generation & Validation Failures
@@ -295,7 +355,7 @@ def _generate_report_markdown(
                 if c.candidate_id in file_link_by_cand
                 else "-"
             )
-            q_reason = strip_ansi(c.quarantine_reason) if c.quarantine_reason else "-"
+            q_reason = _escape_md_cell(c.quarantine_reason)
             lines.append(
                 f"| `{c.candidate_id}` | `{c.target_symbol_name}` | `{c.validation_status.value}` | {q_reason} | {link_str} |"
             )
@@ -304,10 +364,10 @@ def _generate_report_markdown(
     # E. Execution Failures (including Baseline Regression Suite and Candidate Tests)
     failed_baseline = (
         state.baseline_evidence
-        if state.baseline_evidence is not None and state.baseline_evidence.exit_code != 0
+        if state.baseline_evidence is not None and (state.baseline_evidence.exit_code != 0 or _is_timed_out(state.baseline_evidence))
         else None
     )
-    failed_candidates = [ev for ev in state.evidences if ev.exit_code != 0]
+    failed_candidates = [ev for ev in state.evidences if ev.exit_code != 0 or _is_timed_out(ev)]
 
     if failed_baseline is not None or failed_candidates:
         errors_found = True
@@ -341,14 +401,14 @@ def _generate_report_markdown(
     for c in state.candidates:
         ev = ev_map.get(c.candidate_id)
         exit_code_str = str(ev.exit_code) if ev is not None else "-"
-        timed_out_str = "**YES**" if (ev is not None and (ev.timed_out or ev.exit_code == 124)) else ("No" if ev is not None else "-")
+        timed_out_str = "**YES**" if (ev is not None and _is_timed_out(ev)) else ("No" if ev is not None else "-")
         dur_str = f"{ev.duration_sec:.2f}s" if ev is not None else "-"
         if c.candidate_id in file_link_by_cand:
             rel_link = file_link_by_cand[c.candidate_id]
             fn_str = f"[`{rel_link}`](./{rel_link})"
         else:
             fn_str = "-"
-        reason_str = strip_ansi(c.quarantine_reason) if c.quarantine_reason else "-"
+        reason_str = _escape_md_cell(c.quarantine_reason)
 
         lines.append(
             f"| `{c.candidate_id}` | `{c.target_symbol_name}` | `{c.validation_status.value}` | {reason_str} | {exit_code_str} | {timed_out_str} | {dur_str} | {fn_str} |"
@@ -405,7 +465,7 @@ def _generate_report_markdown(
             bug_flag = "**YES**" if d.is_application_bug else "No"
             conf_str = f"`{d.confidence:.2f}` ({int(d.confidence * 100)}%)"
             lines.append(
-                f"| `{d.diagnosis_id}` | `{d.evidence_id}` | `{d.canonical_category.value}` | {conf_str} | `{d.triage_engine.value}` | {bug_flag} | {strip_ansi(d.explanation)} |"
+                f"| `{d.diagnosis_id}` | `{d.evidence_id}` | `{d.canonical_category.value}` | {conf_str} | `{d.triage_engine.value}` | {bug_flag} | {_escape_md_cell(d.explanation)} |"
             )
         lines.append("")
 
