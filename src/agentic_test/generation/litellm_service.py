@@ -111,6 +111,25 @@ def _backoff_delay(attempt_index: int) -> float:
     return min(BACKOFF_CAP_SECONDS, delay)
 
 
+def _retry_after_delay(err: BaseException, fallback: float) -> float:
+    """Honors numeric Retry-After header when present, capped at BACKOFF_CAP_SECONDS."""
+    response = getattr(err, "response", None)
+    headers = getattr(response, "headers", None) if response is not None else None
+    if not isinstance(headers, dict):
+        headers = getattr(err, "headers", None)
+    if isinstance(headers, dict):
+        for k, v in headers.items():
+            if str(k).lower() == "retry-after":
+                try:
+                    parsed = float(str(v).strip())
+                except (TypeError, ValueError):
+                    return fallback
+                if math.isfinite(parsed) and parsed >= 0.0:
+                    return min(BACKOFF_CAP_SECONDS, parsed)
+                return fallback
+    return fallback
+
+
 T = TypeVar("T", bound=BaseModel)
 
 
@@ -385,7 +404,7 @@ class LiteLLMService(LLMService):
                     raise LLMTransportError(
                         f"LLM transport error after {attempts} attempts for model '{self._model}': {type(err).__name__}"
                     ) from None
-                self._sleep_fn(_backoff_delay(attempts))
+                self._sleep_fn(_retry_after_delay(err, _backoff_delay(attempts)))
                 continue
             except Exception as err:
                 status_code = getattr(err, "status_code", None)
@@ -401,7 +420,7 @@ class LiteLLMService(LLMService):
                     raise LLMTransportError(
                         f"LLM communication error after {attempts} attempts for model '{self._model}': {type(err).__name__}"
                     ) from None
-                self._sleep_fn(_backoff_delay(attempts))
+                self._sleep_fn(_retry_after_delay(err, _backoff_delay(attempts)))
                 continue
 
         # 5. Response Validation and Structure Parsing

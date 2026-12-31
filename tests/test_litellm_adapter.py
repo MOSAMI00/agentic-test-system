@@ -730,3 +730,29 @@ def test_synthetic_source_fixture_with_real_body() -> None:
         # 4. No project source or git history
         assert "agentic_test" not in prompt
         assert "Unified Diff:\nNo diff hunks recorded." in prompt
+
+
+def test_honors_retry_after_header_capped() -> None:
+    """DI-WP-04 (row 23): honor numeric Retry-After header capped at BACKOFF_CAP_SECONDS."""
+    sleeps: list[float] = []
+    service = LiteLLMService(
+        api_key=SecretStr("sk-dummy"),
+        allow_external_transmission=True,
+        max_retries=2,
+        sleep_fn=sleeps.append,
+    )
+
+    class _FakeResp:
+        def __init__(self, header_val: str) -> None:
+            self.headers = {"Retry-After": header_val}
+
+    err1 = RateLimitError(message="429", model="gpt-4o-mini", llm_provider="openai")
+    setattr(err1, "response", _FakeResp("3.5"))
+    err2 = RateLimitError(message="429", model="gpt-4o-mini", llm_provider="openai")
+    setattr(err2, "response", _FakeResp("99"))
+
+    with patch("litellm.completion", side_effect=[err1, err2, _create_mock_response('{"name": "ok", "score": 1}')]):
+        result = service.generate_structured("p", "s", SimpleTestSchema)
+
+    assert result.name == "ok"
+    assert sleeps == [3.5, 8.0]
