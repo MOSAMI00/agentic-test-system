@@ -8,6 +8,10 @@ from agentic_test.generation.exceptions import (
     ContextBudgetExceededError,
     GenerationError,
     LLMCommunicationError,
+    LLMNonRetryableRequestError,
+    LLMRefusalError,
+    LLMRunAbortError,
+    LLMTransportError,
     SchemaValidationError,
 )
 from agentic_test.generation.litellm_service import LiteLLMService, RunBudgetTracker
@@ -25,6 +29,10 @@ __all__ = [
     "CandidateSynthesisSchema",
     "GenerationError",
     "LLMCommunicationError",
+    "LLMRunAbortError",
+    "LLMRefusalError",
+    "LLMTransportError",
+    "LLMNonRetryableRequestError",
     "SchemaValidationError",
     "ContextBudgetExceededError",
 ]

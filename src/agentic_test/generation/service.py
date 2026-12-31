@@ -474,7 +474,12 @@ class GenerationService:
 
             # Reuse structural verification and advisory screening only; NEVER prune here (OD-GE-05 #7).
             parsed_tree = self._verify_candidate_structure(new_code, new_imports)
-            self._screen_advisory_gate2(parsed_tree)
+            advisory_findings = self._screen_advisory_gate2(parsed_tree)
+            advisory_feedback = (
+                mask_secrets("\n".join(advisory_findings))
+                if advisory_findings
+                else None
+            )
 
             return TestCandidate(
                 candidate_id=candidate.candidate_id,
@@ -484,7 +489,7 @@ class GenerationService:
                 candidate_code=new_code,
                 imports=new_imports,
                 validation_status=ValidationStatus.PENDING,
-                quarantine_reason=None,
+                quarantine_reason=advisory_feedback,
                 retry_count=next_retry_count,
             )
 
