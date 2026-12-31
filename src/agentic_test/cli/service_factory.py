@@ -14,7 +14,7 @@ import sqlite3
 
 from agentic_test.analysis.service import AnalysisService
 from agentic_test.core.config import settings
-from agentic_test.core.models import FailureCategory
+from agentic_test.core.models import FailureCategory, ProjectLayout
 from agentic_test.core.protocols.sandbox import SandboxManager
 from agentic_test.diagnosis.llm_classifier import DiagnosisResponseSchema
 from agentic_test.diagnosis.service import DiagnosisService
@@ -83,6 +83,8 @@ def default_create_workflow_engine(
     validation_pipeline: Optional[ValidationPipeline] = None,
     execution_service: Optional[ExecutionService] = None,
     diagnosis_service: Optional[DiagnosisService] = None,
+    project_layout: Optional[ProjectLayout] = None,
+    image_tag: Optional[str] = None,
 ) -> WorkflowEngine:
     """
     Constructs a WorkflowEngine with initialized SQLite repository and event store.
@@ -136,6 +138,8 @@ def default_create_workflow_engine(
                 memory_limit=settings.memory_limit,
                 cpu_quota=settings.cpu_quota,
                 pids_limit=settings.pids_limit,
+                project_layout=project_layout,
+                image_tag=image_tag if image_tag is not None else "agentic-runner:0.1.0",
             )
         if diagnosis_service is None:
             diagnosis_service = DiagnosisService(
@@ -264,6 +268,8 @@ def default_create_workflow_engine(
                 memory_limit=settings.memory_limit,
                 cpu_quota=settings.cpu_quota,
                 pids_limit=settings.pids_limit,
+                project_layout=project_layout,
+                image_tag=image_tag if image_tag is not None else "agentic-runner:0.1.0",
             )
 
         if diagnosis_service is None:
