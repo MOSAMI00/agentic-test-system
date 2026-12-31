@@ -380,7 +380,9 @@ class PytestRunner:
         if oom_killed or exit_code == 137:
             return "Process terminated due to out-of-memory (OOM) or SIGKILL"
         if exit_code == 2:
-            return "Execution interrupted by user or signal"
+            return "Execution interrupted by user or signal, or collection interrupted"
+        if exit_code == 4:
+            return "pytest command-line usage error"
         if exit_code == 5:
             return "No tests were collected"
         if exit_code == 0:
