@@ -1061,6 +1061,10 @@ class ExecutionService:
             n = _norm(name)
             if fnmatch.fnmatch(n, ".agentic_test.db*"):
                 return True
+            if n.startswith(".env") and not n.endswith((".example", ".sample", ".template")):
+                return True
+            if n.endswith((".pem", ".key")) or n == ".netrc":
+                return True
             if is_dir:
                 if at_root and n in (".agentic_test", ".venv", ".mypy_cache", ".pytest_cache", ".ruff_cache"):
                     return True
@@ -1069,10 +1073,6 @@ class ExecutionService:
                 return False
             # Files
             if at_root and (n == ".coverage" or n.startswith(".coverage.")):
-                return True
-            if n.startswith(".env") and not n.endswith((".example", ".sample", ".template")):
-                return True
-            if n.endswith((".pem", ".key")) or n == ".netrc":
                 return True
             return False
 
@@ -1092,6 +1092,8 @@ class ExecutionService:
                     elif is_dir:
                         _copy_dir(src_p, dst_p, at_root=False)
                     else:
+                        if os.lstat(src_p).st_nlink > 1:
+                            continue
                         shutil.copyfile(src_p, dst_p)
 
         try:

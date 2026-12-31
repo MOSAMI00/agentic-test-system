@@ -186,3 +186,80 @@ def test_dfr_wp14_exclusions_cleanup_on_exception(tmp_path: Path) -> None:
         svc.execute(plan, cands)
     assert len(sb.mounted_sources) == 1
     assert not sb.mounted_sources[0].exists()
+
+
+def test_dfr_wp14_excludes_sensitive_directories(tmp_path: Path) -> None:
+    """OD-DFR-EXCL3 (AUD-03): sensitive name rules also apply to directories."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / ".env.example").write_text("SECRET=\n", encoding="utf-8")
+    (repo / ".env").mkdir()
+    (repo / ".env" / "secret.txt").write_text("top-secret\n", encoding="utf-8")
+    (repo / "sub" / ".env").mkdir(parents=True)
+    (repo / "sub" / ".env" / "nested.txt").write_text("nested-secret\n", encoding="utf-8")
+    (repo / "certs.pem").mkdir()
+    (repo / "certs.pem" / "chain.txt").write_text("pem-dir\n", encoding="utf-8")
+    (repo / "keys.key").mkdir()
+    (repo / "keys.key" / "id.txt").write_text("key-dir\n", encoding="utf-8")
+    (repo / ".netrc").mkdir()
+    (repo / ".netrc" / "cred.txt").write_text("netrc-dir\n", encoding="utf-8")
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_a.py").write_text("def test_a(): assert True\n", encoding="utf-8")
+
+    sb = _SnapshotInspector()
+    svc = ExecutionService(sandbox_manager=sb, source_root=repo)
+    plan, cands = _plan_and_cand()
+    svc.execute(plan, cands)
+
+    found = set(sb.entries[0])
+    for absent in (
+        ".env",
+        ".env/secret.txt",
+        "sub/.env",
+        "sub/.env/nested.txt",
+        "certs.pem",
+        "certs.pem/chain.txt",
+        "keys.key",
+        "keys.key/id.txt",
+        ".netrc",
+        ".netrc/cred.txt",
+    ):
+        assert absent not in found, f"Sensitive directory entry should be excluded: {absent}"
+    assert "app.py" in found
+    assert ".env.example" in found
+
+
+def test_dfr_wp14_excludes_hard_linked_files(tmp_path: Path) -> None:
+    """OD-DFR-EXCL3 (AUD-02): omit regular files with st_nlink > 1."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    env_file = repo / ".env"
+    env_file.write_text("SECRET=1\n", encoding="utf-8")
+    normal_a = repo / "normal_a.py"
+    normal_a.write_text("a = 1\n", encoding="utf-8")
+    ordinary = repo / "ordinary.py"
+    ordinary.write_text("o = 1\n", encoding="utf-8")
+    (repo / ".env.example").write_text("SECRET=\n", encoding="utf-8")
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_a.py").write_text("def test_a(): assert True\n", encoding="utf-8")
+
+    try:
+        os.link(env_file, repo / "hardlink_to_env.txt")
+        os.link(normal_a, repo / "normal_b.py")
+    except OSError as exc:
+        pytest.skip(f"Platform cannot create hard links: {exc}")
+
+    sb = _SnapshotInspector()
+    svc = ExecutionService(sandbox_manager=sb, source_root=repo)
+    plan, cands = _plan_and_cand()
+    svc.execute(plan, cands)
+
+    found = set(sb.entries[0])
+    assert ".env" not in found
+    assert "hardlink_to_env.txt" not in found
+    # Documented trade-off: both ordinary hard-linked files have st_nlink > 1
+    assert "normal_a.py" not in found
+    assert "normal_b.py" not in found
+    assert "ordinary.py" in found
+    assert ".env.example" in found
