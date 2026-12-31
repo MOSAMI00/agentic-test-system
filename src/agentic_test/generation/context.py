@@ -650,8 +650,9 @@ class ContextAssembler:
         except SyntaxError:
             return code
 
-        # Compute line start character offsets (1-indexed lines -> 0-indexed offset)
-        lines = code.splitlines(keepends=True)
+        # AST col_offset / end_col_offset are UTF-8 byte offsets, not character offsets (CC-GE-01).
+        raw_bytes = code.encode("utf-8")
+        lines = raw_bytes.splitlines(keepends=True)
         line_offsets: List[int] = [0]
         for line in lines:
             line_offsets.append(line_offsets[-1] + len(line))
@@ -676,10 +677,11 @@ class ContextAssembler:
         if not spans:
             return code
 
-        result = code
+        result = raw_bytes
+        placeholder = b'"""[Docstring pruned]"""'
         for start_off, end_off in sorted(spans, key=lambda s: s[0], reverse=True):
-            result = result[:start_off] + '"""[Docstring pruned]"""' + result[end_off:]
-        return result
+            result = result[:start_off] + placeholder + result[end_off:]
+        return result.decode("utf-8")
 
     def _build_prompt_text(
         self,
