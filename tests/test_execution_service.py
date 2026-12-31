@@ -403,7 +403,9 @@ def test_sandbox_confinement_config_parameters(tmp_path: Path) -> None:
     assert config.cpu_quota == 2.0
     assert config.pids_limit == 50
     assert config.image_tag == "agentic-runner:custom"
-    assert config.read_only_mounts[source_dir.resolve()] == "/workspace/src"
+    ro_src_mounts = [k for k, v in config.read_only_mounts.items() if v == "/workspace/src"]
+    assert len(ro_src_mounts) == 1
+    assert ro_src_mounts[0] != source_dir.resolve()
 
 
 # =====================================================================

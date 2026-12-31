@@ -463,6 +463,7 @@ class ExecutionService:
             self._cov_source = cov_source
 
         scratch_dir: Optional[Path] = None
+        filtered_source_dir: Optional[Path] = None
         integrity_verified = False
         in_flight_error: Optional[BaseException] = None
         try:
@@ -495,6 +496,10 @@ class ExecutionService:
             env = self._build_container_env()
             env["COVERAGE_FILE"] = "/workspace/output/.coverage"
 
+            # DFR-WP-14 / OD-DFR-ISOLATE (row 37, Option A): mount a filtered
+            # read-only snapshot omitting .agentic_test.db* instead of source_root.
+            filtered_source_dir = self._create_filtered_source_snapshot()
+
             sandbox_config = SandboxConfig(
                 image_tag=self._image_tag,
                 timeout_sec=self._timeout_sec,
@@ -502,7 +507,7 @@ class ExecutionService:
                 cpu_quota=self._cpu_quota,
                 pids_limit=self._pids_limit,
                 network_disabled=True,
-                read_only_mounts={self._source_root: "/workspace/src"},
+                read_only_mounts={filtered_source_dir: "/workspace/src"},
                 read_write_mounts={scratch_dir: "/workspace/output"},
                 environment_vars=env,
             )
@@ -612,6 +617,8 @@ class ExecutionService:
                 if not integrity_verified:
                     self._verify_source_integrity(pre_source_hash, chained_cause=in_flight_error)
             finally:
+                if filtered_source_dir is not None and filtered_source_dir.exists():
+                    shutil.rmtree(filtered_source_dir, ignore_errors=True)
                 if scratch_dir is not None and not self._keep_artifacts:
                     shutil.rmtree(scratch_dir, ignore_errors=True)
 
@@ -754,6 +761,7 @@ class ExecutionService:
         # 4. Set up ephemeral staging area and scratch output directory
         staging_area: Optional[CandidateStagingArea] = None
         scratch_dir: Optional[Path] = None
+        filtered_source_dir: Optional[Path] = None
         created_staging_dir: Optional[Path] = None
         integrity_verified = False
         in_flight_error: Optional[BaseException] = None
@@ -790,8 +798,11 @@ class ExecutionService:
             os.chmod(scratch_dir, 0o1777)
 
             # 5. Build volume isolation mounts (Stage 3 Section 4.4.4.5)
+            # DFR-WP-14 / OD-DFR-ISOLATE (row 37, Option A): mount a filtered
+            # read-only snapshot omitting .agentic_test.db* instead of source_root.
+            filtered_source_dir = self._create_filtered_source_snapshot()
             read_only_mounts: Dict[Path, str] = {
-                self._source_root: "/workspace/src",
+                filtered_source_dir: "/workspace/src",
             }
 
             if passed_candidates:
@@ -1013,6 +1024,9 @@ class ExecutionService:
                 elif created_staging_dir is not None and created_staging_dir.exists():
                     shutil.rmtree(created_staging_dir, ignore_errors=True)
 
+                if filtered_source_dir is not None and filtered_source_dir.exists():
+                    shutil.rmtree(filtered_source_dir, ignore_errors=True)
+
                 if scratch_dir is not None and scratch_dir.exists():
                     shutil.rmtree(scratch_dir, ignore_errors=True)
 
@@ -1023,6 +1037,43 @@ class ExecutionService:
                     raise ExecutionError(
                         f"Staging cleanup failed: {cleanup_error}"
                     ) from cleanup_error
+
+    def _create_filtered_source_snapshot(self) -> Path:
+        """
+        Creates a mode-0700 temporary copy of ``self._source_root`` in the system temp
+        directory (outside the repo), omitting only files matching ``.agentic_test.db*``
+        and preserving symlinks without dereferencing (DFR-WP-14 / row 37, Option A).
+        """
+        import fnmatch
+
+        snapshot_root = Path(tempfile.mkdtemp(prefix="agentic_src_snapshot_"))
+        try:
+            os.chmod(snapshot_root, 0o700)
+        except OSError:
+            pass
+
+        def _copy_dir(src_dir: Path, dst_dir: Path) -> None:
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            with os.scandir(src_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    if fnmatch.fnmatch(name, ".agentic_test.db*"):
+                        continue
+                    src_p = src_dir / name
+                    dst_p = dst_dir / name
+                    if entry.is_symlink():
+                        os.symlink(os.readlink(src_p), dst_p)
+                    elif entry.is_dir(follow_symlinks=False):
+                        _copy_dir(src_p, dst_p)
+                    else:
+                        shutil.copyfile(src_p, dst_p)
+
+        try:
+            _copy_dir(self._source_root, snapshot_root)
+        except BaseException:
+            shutil.rmtree(snapshot_root, ignore_errors=True)
+            raise
+        return snapshot_root
 
     def _collect_known_repo_files(self) -> Optional[List[Path]]:
         """
