@@ -3,8 +3,10 @@ SQLite database connection management and DDL schema initialization.
 Adheres strictly to Stage 3 Section 4.4.7 (Listing 4.4) and Slice 1.6.2A contracts.
 """
 
+import os
 from pathlib import Path
 import sqlite3
+import sys
 from typing import Union
 
 
@@ -134,7 +136,14 @@ def get_connection(db_path: Union[str, Path] = ":memory:") -> sqlite3.Connection
     """
     path_str = str(db_path) if isinstance(db_path, Path) else db_path
     is_uri = isinstance(path_str, str) and path_str.startswith("file:")
+    is_memory = _is_memory_db(db_path)
+    if not is_memory and not is_uri:
+        Path(path_str).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(database=path_str, uri=is_uri)
+    if not is_memory and not is_uri and sys.platform != "win32":
+        db_file = Path(path_str)
+        if db_file.exists():
+            os.chmod(db_file, 0o600)
     conn.row_factory = sqlite3.Row
 
     # Foreign keys must be explicitly enabled on every SQLite connection

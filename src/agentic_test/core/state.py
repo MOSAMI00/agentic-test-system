@@ -86,6 +86,7 @@ class WorkflowState(BaseModel):
         has_evidences = "evidences" in data
 
         if has_evidence:
+            data = dict(data)
             legacy_val = data.pop("evidence")
             if legacy_val is None:
                 if not has_evidences:

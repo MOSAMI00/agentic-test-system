@@ -8,12 +8,33 @@ from enum import Enum
 import json
 from pathlib import Path
 import sqlite3
+from types import MappingProxyType
 from typing import Any, List, Optional, Union
 import uuid
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from agentic_test.storage.database import get_connection
+from agentic_test.storage.database import get_connection, init_db
+
+
+class _FrozenList(tuple[Any, ...]):
+    """Immutable tuple subclass that compares equal to equivalent lists for JSON round-trip parity."""
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, list):
+            return super().__eq__(tuple(other))
+        return super().__eq__(other)
+
+
+def _freeze_payload(value: Any) -> Any:
+    """Recursively freezes mappings and lists so nested payload mutation is rejected (ST-08)."""
+    if isinstance(value, MappingProxyType):
+        return MappingProxyType({k: _freeze_payload(v) for k, v in value.items()})
+    if isinstance(value, dict):
+        return MappingProxyType({k: _freeze_payload(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return _FrozenList(_freeze_payload(v) for v in value)
+    return value
 
 
 class EventRecord(BaseModel):
@@ -21,14 +42,19 @@ class EventRecord(BaseModel):
     Immutable representation of a persisted workflow telemetry event.
     Satisfies NFR-05 (Audit Logging).
     """
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
 
     event_id: str
     run_id: str
     event_type: str
     node_name: Optional[str] = None
-    payload: Any = Field(default_factory=dict)
+    payload: Any = Field(default_factory=lambda: MappingProxyType({}))
     emitted_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+    @field_validator("payload", mode="before")
+    @classmethod
+    def _freeze_event_payload(cls, value: Any) -> Any:
+        return _freeze_payload(value)
 
 
 class SQLiteEventStore:
@@ -40,8 +66,22 @@ class SQLiteEventStore:
     def __init__(self, target: Union[sqlite3.Connection, str, Path] = ":memory:") -> None:
         if isinstance(target, sqlite3.Connection):
             self._conn = target
+            self._owns_connection = False
         else:
             self._conn = get_connection(target)
+            init_db(self._conn)
+            self._owns_connection = True
+
+    def close(self) -> None:
+        """Closes the underlying SQLite connection only when owned by this store (ST-03)."""
+        if self._owns_connection:
+            self._conn.close()
+
+    def __enter__(self) -> "SQLiteEventStore":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
 
     @property
     def connection(self) -> sqlite3.Connection:

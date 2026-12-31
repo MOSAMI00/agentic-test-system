@@ -43,6 +43,18 @@ BINARY_EXTENSIONS: Set[str] = {
     ".tar", ".gz", ".db", ".sqlite", ".bin",
 }
 
+# SQLite sidecar filename suffixes excluded alongside .db / .sqlite (ST-01, OD-RC-01 = A).
+SQLITE_SIDECAR_SUFFIXES = (
+    ".db-wal", ".db-shm", ".db-journal",
+    ".sqlite-wal", ".sqlite-shm", ".sqlite-journal",
+    ".sqlite3-wal", ".sqlite3-shm", ".sqlite3-journal",
+)
+
+
+def _is_binary_or_sqlite_sidecar(path: Path) -> bool:
+    name_lower = path.name.lower()
+    return path.suffix.lower() in BINARY_EXTENSIONS or name_lower.endswith(SQLITE_SIDECAR_SUFFIXES)
+
 
 def is_excluded_path(path: Path, repo_root: Optional[Path] = None) -> bool:
     """
@@ -66,7 +78,7 @@ def is_excluded_path(path: Path, repo_root: Optional[Path] = None) -> bool:
             try:
                 rel_path = path.relative_to(repo_root.resolve())
             except ValueError:
-                return path.suffix.lower() in BINARY_EXTENSIONS
+                return _is_binary_or_sqlite_sidecar(path)
 
     parts = rel_path.parts
     if not parts:
@@ -92,8 +104,8 @@ def is_excluded_path(path: Path, repo_root: Optional[Path] = None) -> bool:
             except OSError:
                 continue
 
-    # 4. Binary file extensions
-    if rel_path.suffix.lower() in BINARY_EXTENSIONS:
+    # 4. Binary file extensions and SQLite sidecar files (ST-01)
+    if _is_binary_or_sqlite_sidecar(rel_path):
         return True
 
     return False

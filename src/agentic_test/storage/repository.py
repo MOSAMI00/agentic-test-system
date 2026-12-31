@@ -23,7 +23,7 @@ from agentic_test.core.models import (
     WorkflowRoute,
 )
 from agentic_test.core.state import WorkflowState
-from agentic_test.storage.database import get_connection
+from agentic_test.storage.database import get_connection, init_db
 
 
 class RunRecord(BaseModel):
@@ -69,8 +69,22 @@ class SQLiteRepository:
     def __init__(self, target: Union[sqlite3.Connection, str, Path] = ":memory:") -> None:
         if isinstance(target, sqlite3.Connection):
             self._conn = target
+            self._owns_connection = False
         else:
             self._conn = get_connection(target)
+            init_db(self._conn)
+            self._owns_connection = True
+
+    def close(self) -> None:
+        """Closes the underlying SQLite connection only when owned by this repository (ST-03)."""
+        if self._owns_connection:
+            self._conn.close()
+
+    def __enter__(self) -> "SQLiteRepository":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
 
     @property
     def connection(self) -> sqlite3.Connection:
@@ -196,7 +210,17 @@ class SQLiteRepository:
         """
         Saves a test candidate entity.
         Never mutates the input candidate instance.
+        Rejects cross-run ownership overwrites (ST-05).
         """
+        existing = self._conn.execute(
+            "SELECT run_id FROM test_candidates WHERE candidate_id = ?;",
+            (candidate.candidate_id,),
+        ).fetchone()
+        if existing is not None and existing["run_id"] != candidate.run_id:
+            raise ValueError(
+                f"Run ownership violation: candidate '{candidate.candidate_id}' belongs to run "
+                f"'{existing['run_id']}', cannot overwrite for run '{candidate.run_id}'"
+            )
         sql = """
         INSERT INTO test_candidates (
             candidate_id, run_id, target_symbol, test_file_path, candidate_code,
@@ -311,6 +335,16 @@ class SQLiteRepository:
         Saves execution telemetry evidence, supporting nullable candidate_id for baseline evidence.
         Enforces candidate/run consistency before insertion.
         """
+        existing_ev = self._conn.execute(
+            "SELECT run_id FROM execution_evidence WHERE evidence_id = ?;",
+            (evidence.evidence_id,),
+        ).fetchone()
+        if existing_ev is not None and existing_ev["run_id"] != evidence.run_id:
+            raise ValueError(
+                f"Run ownership violation: evidence '{evidence.evidence_id}' belongs to run "
+                f"'{existing_ev['run_id']}', cannot overwrite for run '{evidence.run_id}'"
+            )
+
         if evidence.candidate_id is not None:
             # Enforce run consistency: verify candidate belongs to the same run
             cursor = self._conn.execute(
@@ -504,6 +538,16 @@ class SQLiteRepository:
                 )
             effective_run_id = run_id
 
+        existing_diag = self._conn.execute(
+            "SELECT run_id FROM failure_diagnoses WHERE diagnosis_id = ?;",
+            (diagnosis.diagnosis_id,),
+        ).fetchone()
+        if existing_diag is not None and existing_diag["run_id"] != effective_run_id:
+            raise ValueError(
+                f"Run ownership violation: diagnosis '{diagnosis.diagnosis_id}' belongs to run "
+                f"'{existing_diag['run_id']}', cannot overwrite for run '{effective_run_id}'"
+            )
+
         sql = """
         INSERT INTO failure_diagnoses (
             diagnosis_id, run_id, evidence_id, canonical_category, confidence,
@@ -669,7 +713,7 @@ class SQLiteRepository:
             SELECT checkpoint_id, run_id, step_index, node_name, state_payload, created_at
             FROM checkpoints
             WHERE run_id = ?
-            ORDER BY step_index DESC, created_at DESC, checkpoint_id DESC
+            ORDER BY rowid DESC
             LIMIT 1;
             """,
             (run_id.strip(),),
