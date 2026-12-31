@@ -456,6 +456,9 @@ class ExecutionService:
                 else self._cov_source
             )
         )
+        # Row 33c (DECIDED): intentionally keep self._cov_source synced to the
+        # resolved layout default when not explicitly configured, because
+        # _verify_settings_comparable compares against self._cov_source (CLI-03).
         if not self._cov_source_explicit:
             self._cov_source = cov_source
 
