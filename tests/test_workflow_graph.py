@@ -219,7 +219,11 @@ def test_generate_tests_node_success() -> None:
 
     assert initial_state.candidates == ()
     assert new_state.candidates == (cand1, cand2)
-    mock_gen_service.generate.assert_called_once_with(plan)
+    mock_gen_service.generate.assert_called_once_with(
+        plan,
+        project_layout=initial_state.snapshot.project_layout if initial_state.snapshot else None,
+        existing_test_files=initial_state.snapshot.existing_test_files if initial_state.snapshot else (),
+    )
 
 
 def test_generate_tests_node_missing_plan() -> None:

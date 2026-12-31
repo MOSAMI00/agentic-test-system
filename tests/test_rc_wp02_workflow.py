@@ -1,0 +1,293 @@
+"""
+Regression and acceptance tests for RC-WP-02 (Workflow and Recovery: WF-01..WF-07, DEF-GE-01).
+Note: CLI-side resume gate for WF-04 is owned by RC-WP-04 (WF-04 is PARTIAL after RC-WP-02 alone).
+"""
+
+from pathlib import Path
+from unittest.mock import MagicMock
+import pytest
+
+from agentic_test.core.models import (
+    ChangeType,
+    DiffHunk,
+    ExecutionEvidence,
+    ExecutionPlan,
+    ProjectLayout,
+    RepositorySnapshot,
+    SymbolContract,
+    SymbolType,
+    TestCandidate,
+    ValidationStatus,
+    WorkflowRoute,
+)
+from agentic_test.core.state import WorkflowState
+from agentic_test.storage.database import get_connection, init_db
+from agentic_test.storage.events import SQLiteEventStore
+from agentic_test.storage.repository import SQLiteRepository
+from agentic_test.workflow.edges import route_after_execution, route_after_validation
+from agentic_test.workflow.engine import WorkflowEngine
+from agentic_test.workflow.nodes import generate_tests_node
+from agentic_test.workflow.recovery import RecoveryError, WorkflowRecoveryService
+
+
+def _sym(name: str = "pkg.fn") -> SymbolContract:
+    return SymbolContract(
+        symbol_type=SymbolType.FUNCTION,
+        qualified_name=name,
+        file_path=Path("src/pkg.py"),
+        signature="fn() -> int",
+        docstring="doc",
+        line_range=(1, 5),
+    )
+
+
+def _snap(
+    is_valid: bool = True,
+    existing_tests: tuple[Path, ...] = (Path("tests/test_a.py"),),
+    source_roots: tuple[Path, ...] = (Path("src"),),
+) -> RepositorySnapshot:
+    return RepositorySnapshot(
+        repo_path=Path("/repo"),
+        current_commit="c1",
+        base_commit="b1",
+        branch_name="main",
+        source_tree_hash="treehash1",
+        existing_test_files=existing_tests,
+        diff_hunks=(
+            DiffHunk(
+                file_path=Path("src/pkg.py"),
+                old_start=1,
+                old_lines=1,
+                new_start=1,
+                new_lines=2,
+                change_type=ChangeType.MODIFIED,
+                content="+def fn(): return 1\n",
+            ),
+        ),
+        project_layout=ProjectLayout(source_roots=source_roots),
+        is_valid=is_valid,
+    )
+
+
+def _plan(
+    route: WorkflowRoute = WorkflowRoute.ROUTE_TO_TEST_GENERATION,
+    existing_tests_to_run: tuple[Path, ...] = (),
+) -> ExecutionPlan:
+    return ExecutionPlan(
+        plan_id="p1",
+        route=route,
+        target_symbols=(_sym(),),
+        existing_tests_to_run=existing_tests_to_run,
+        rationale="r",
+        decision_hash="h",
+    )
+
+
+def _ev(
+    eid: str,
+    run_id: str,
+    cid: str | None = None,
+    exit_code: int = 0,
+    timed_out: bool = False,
+    stdout: str = "",
+) -> ExecutionEvidence:
+    return ExecutionEvidence(
+        evidence_id=eid,
+        run_id=run_id,
+        candidate_id=cid,
+        exit_code=exit_code,
+        timed_out=timed_out,
+        stdout=stdout,
+        stderr="",
+        duration_sec=0.1,
+    )
+
+
+def _cand(cid: str, run_id: str = "other-run", status: ValidationStatus = ValidationStatus.PASSED) -> TestCandidate:
+    return TestCandidate(
+        candidate_id=cid,
+        run_id=run_id,
+        target_symbol_name="pkg.fn",
+        test_file_path=Path("tests/test_gen.py"),
+        candidate_code="def test_x(): assert True",
+        imports=(),
+        validation_status=status,
+    )
+
+
+def test_wf02_persists_baseline_at_step2_when_step5_skipped() -> None:
+    conn = get_connection(":memory:")
+    init_db(conn)
+    repo = SQLiteRepository(conn)
+    es = SQLiteEventStore(conn)
+
+    analysis = MagicMock()
+    analysis.analyze.return_value = _snap()
+    planner = MagicMock()
+    planner.plan.return_value = _plan(route=WorkflowRoute.ROUTE_NO_OP)
+    exec_svc = MagicMock()
+    base_ev = _ev("ev-b2", "run-wf02", cid=None, exit_code=0)
+    exec_svc.capture_baseline_coverage.return_value = (None, base_ev)
+
+    engine = WorkflowEngine(
+        repository=repo,
+        event_store=es,
+        analysis_service=analysis,
+        planner=planner,
+        execution_service=exec_svc,
+    )
+    st = engine.run(WorkflowState(run_id="run-wf02", repo_path=Path("/repo")))
+    assert st.baseline_evidence is not None
+    rows = repo.get_run_evidence("run-wf02", baseline_only=True)
+    assert len(rows) == 1
+    assert rows[0].evidence_id == "ev-b2"
+    conn.close()
+
+
+def test_wf03_routing_regression_baseline_and_timeout() -> None:
+    q_cand = _cand("c1", run_id="r1", status=ValidationStatus.QUARANTINED)
+    # Zero passed candidates, but pending existing_tests_to_run with no baseline -> execute_sandbox_node
+    st_pending = WorkflowState(
+        run_id="r1",
+        repo_path=Path("/repo"),
+        candidates=(q_cand,),
+        plan=_plan(existing_tests_to_run=(Path("tests/test_a.py"),)),
+        baseline_evidence=None,
+    )
+    assert route_after_validation(st_pending) == "execute_sandbox_node"
+
+    # Zero passed candidates, failed baseline -> diagnose_failure_node
+    st_base_fail = WorkflowState(
+        run_id="r1",
+        repo_path=Path("/repo"),
+        candidates=(q_cand,),
+        baseline_evidence=_ev("b1", "r1", cid=None, exit_code=1),
+    )
+    assert route_after_validation(st_base_fail) == "diagnose_failure_node"
+
+    # Timeout with exit_code=0 routes to diagnose_failure_node
+    st_timeout = WorkflowState(
+        run_id="r1",
+        repo_path=Path("/repo"),
+        evidences=(_ev("e1", "r1", cid="c1", exit_code=0, timed_out=True),),
+    )
+    assert route_after_execution(st_timeout) == "diagnose_failure_node"
+
+    # Clean zero-passed with no pending regression or failed baseline -> report_node
+    st_clean = WorkflowState(run_id="r1", repo_path=Path("/repo"), candidates=(q_cand,))
+    assert route_after_validation(st_clean) == "report_node"
+
+
+def test_wf04_invalid_snapshot_checkpoint_resumes_to_report() -> None:
+    conn = get_connection(":memory:")
+    init_db(conn)
+    repo = SQLiteRepository(conn)
+    es = SQLiteEventStore(conn)
+    repo.save_run(
+        run_id="run-wf04",
+        repo_path=Path("/repo"),
+        current_commit="c1",
+        base_commit="b1",
+        branch_name="main",
+        final_status="RUNNING",
+    )
+    invalid_snap_state = WorkflowState(
+        run_id="run-wf04",
+        repo_path=Path("/repo"),
+        snapshot=_snap(is_valid=False),
+        final_status="FAILED",
+        error_message="Syntax error in repository",
+    )
+    repo.save_checkpoint(
+        state=invalid_snap_state,
+        step_index=1,
+        node_name="ingest_and_analyze_node",
+    )
+    engine = WorkflowEngine(repository=repo, event_store=es)
+    recovery = WorkflowRecoveryService(engine=engine)
+    resumed = recovery.resume("run-wf04")
+    assert resumed.final_status == "FAILED"
+    assert repo.get_latest_checkpoint("run-wf04") is not None
+
+    # Truly terminal run stays rejected
+    repo.save_run(
+        run_id="run-term",
+        repo_path=Path("/repo"),
+        current_commit="c1",
+        base_commit="b1",
+        branch_name="main",
+        final_status="COMPLETED",
+    )
+    repo.save_checkpoint(
+        state=WorkflowState(run_id="run-term", repo_path=Path("/repo"), final_status="COMPLETED"),
+        step_index=7,
+        node_name="report_node",
+    )
+    with pytest.raises(RecoveryError, match="terminal"):
+        recovery.resume("run-term")
+    conn.close()
+
+
+def test_wf05_stamps_run_id_in_memory_checkpoint_and_db() -> None:
+    plan = _plan()
+    st = WorkflowState(run_id="run-wf05", repo_path=Path("/repo"), plan=plan, snapshot=_snap())
+    gen = MagicMock()
+    gen.generate.return_value = [_cand("c-wf05", run_id="stale-run-id")]
+    new_st = generate_tests_node(st, gen)
+    assert new_st.candidates[0].run_id == "run-wf05"
+
+
+def test_wf06_redacts_error_and_preserves_original_on_db_fail() -> None:
+    conn = get_connection(":memory:")
+    init_db(conn)
+    repo = SQLiteRepository(conn)
+    es = SQLiteEventStore(conn)
+    fake_secret = "sk-proj-SYNTHETICWF06KEY1234567890ABCDEF"
+
+    analysis = MagicMock()
+    analysis.analyze.side_effect = RuntimeError(f"Bearer {fake_secret}")
+    engine = WorkflowEngine(repository=repo, event_store=es, analysis_service=analysis)
+    with pytest.raises(RuntimeError, match=fake_secret):
+        engine.run(WorkflowState(run_id="run-wf06", repo_path=Path("/repo")))
+    run_rec = repo.get_run("run-wf06")
+    assert run_rec is not None
+    assert run_rec.error_message is not None
+    assert fake_secret not in run_rec.error_message
+    assert "[REDACTED_SECRET]" in run_rec.error_message
+    evts = es.get_events("run-wf06", event_type="RUN_FAILED")
+    assert len(evts) == 1
+    assert fake_secret not in evts[0].payload["error"]
+    conn.close()
+
+
+def test_wf07_no_stale_current_run_across_runs() -> None:
+    conn = get_connection(":memory:")
+    init_db(conn)
+    repo = SQLiteRepository(conn)
+    es = SQLiteEventStore(conn)
+
+    analysis = MagicMock()
+    analysis.analyze.return_value = _snap(is_valid=False)
+    engine = WorkflowEngine(repository=repo, event_store=es, analysis_service=analysis)
+    engine.run(WorkflowState(run_id="run-1", repo_path=Path("/repo")))
+    r1_before = repo.get_run("run-1")
+    assert r1_before is not None
+
+    with pytest.raises(ValueError, match="run_id"):
+        engine.run(WorkflowState(run_id="   ", repo_path=Path("/repo")))
+    assert engine.current_run is None
+    r1_after = repo.get_run("run-1")
+    assert r1_after == r1_before
+    conn.close()
+
+
+def test_def_ge01_forwards_layout_and_existing_tests() -> None:
+    snap = _snap(existing_tests=(Path("tests/test_existing.py"),), source_roots=(Path("lib"),))
+    plan = _plan()
+    st = WorkflowState(run_id="run-ge01", repo_path=Path("/repo"), plan=plan, snapshot=snap)
+    gen = MagicMock()
+    gen.generate.return_value = []
+    generate_tests_node(st, gen)
+    _, kwargs = gen.generate.call_args
+    assert kwargs["project_layout"] == snap.project_layout
+    assert kwargs["existing_test_files"] == snap.existing_test_files

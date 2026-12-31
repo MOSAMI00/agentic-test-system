@@ -55,13 +55,21 @@ def route_after_validation(state: WorkflowState) -> str:
 
     Transitions:
     - At least one candidate has validation_status == PASSED -> execute_sandbox_node
-    - Zero candidates passed (all rejected or quarantined) -> report_node
+    - Pending regression tests with no baseline evidence yet -> execute_sandbox_node (WF-03)
+    - Baseline evidence already failed or timed out -> diagnose_failure_node (WF-03)
+    - Otherwise -> report_node
 
     :param state: Current immutable WorkflowState containing candidates.
     :return: Name of target node.
     """
     if any(c.validation_status == ValidationStatus.PASSED for c in state.candidates):
         return "execute_sandbox_node"
+    if state.baseline_evidence is None and state.plan is not None and state.plan.existing_tests_to_run:
+        return "execute_sandbox_node"
+    if state.baseline_evidence is not None and (
+        state.baseline_evidence.exit_code != 0 or state.baseline_evidence.timed_out
+    ):
+        return "diagnose_failure_node"
     return "report_node"
 
 
@@ -70,14 +78,16 @@ def route_after_execution(state: WorkflowState) -> str:
     Evaluates sandbox execution outcomes across baseline and candidate evidences.
 
     Transitions:
-    - Baseline evidence or any candidate evidence has exit_code != 0 -> diagnose_failure_node
-    - All evidences succeeded (exit_code == 0) -> report_node
+    - Baseline evidence or any candidate evidence has exit_code != 0 or timed_out -> diagnose_failure_node
+    - All evidences succeeded (exit_code == 0 and not timed_out) -> report_node
 
     :param state: Current immutable WorkflowState containing evidences.
     :return: Name of target node.
     """
-    if state.baseline_evidence is not None and state.baseline_evidence.exit_code != 0:
+    if state.baseline_evidence is not None and (
+        state.baseline_evidence.exit_code != 0 or state.baseline_evidence.timed_out
+    ):
         return "diagnose_failure_node"
-    if any(ev.exit_code != 0 for ev in state.evidences):
+    if any(ev.exit_code != 0 or ev.timed_out for ev in state.evidences):
         return "diagnose_failure_node"
     return "report_node"

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Dict, Optional, Set, Tuple
 
 from agentic_test.analysis.service import AnalysisService
+from agentic_test.core.redaction import mask_secrets
 from agentic_test.core.state import WorkflowState
 from agentic_test.diagnosis.service import DiagnosisService
 from agentic_test.execution.service import ExecutionService
@@ -97,6 +98,7 @@ class WorkflowRecoveryService:
         7. On exception: updates run to FAILED with error_message, emits RUN_FAILED, and re-raises.
         8. Returns final completed WorkflowState.
         """
+        self.engine._current_run = None
         if not run_id or not run_id.strip():
             raise RecoveryError("run_id must be a non-empty string")
 
@@ -105,13 +107,20 @@ class WorkflowRecoveryService:
         if checkpoint is None:
             raise RecoveryError(f"No checkpoint found for run '{run_id}'. Cannot resume.")
 
-        # 2. Verify run is not in terminal status
+        # 2. Verify run is not in terminal status (allow eligible early invalid-snapshot checkpoint, WF-04)
         run_record = self.repository.get_run(run_id)
         if run_record is not None and run_record.final_status in ("COMPLETED", "FAILED"):
             raise RecoveryError(
                 f"Cannot resume run '{run_id}': run is already in terminal status '{run_record.final_status}'."
             )
-        if checkpoint.step_index >= 7 or checkpoint.state.final_status in ("COMPLETED", "FAILED"):
+        eligible_invalid_snapshot = (
+            checkpoint.step_index < 7
+            and checkpoint.state.snapshot is not None
+            and not checkpoint.state.snapshot.is_valid
+        )
+        if checkpoint.step_index >= 7 or (
+            checkpoint.state.final_status in ("COMPLETED", "FAILED") and not eligible_invalid_snapshot
+        ):
             raise RecoveryError(
                 f"Cannot resume run '{run_id}': latest checkpoint (step {checkpoint.step_index}) is terminal."
             )
@@ -250,28 +259,34 @@ class WorkflowRecoveryService:
             return state
 
         except Exception as exc:
-            error_msg = str(exc)
+            error_msg = mask_secrets(str(exc))
             curr_run = self.engine._current_run or run_record
-            self.engine._current_run = self.repository.save_run(
-                run_id=state.run_id,
-                repo_path=state.repo_path,
-                current_commit=curr_run.current_commit if curr_run else "unknown",
-                base_commit=curr_run.base_commit if curr_run else "unknown",
-                branch_name=curr_run.branch_name if curr_run else "unknown",
-                route_selected=state.plan.route.value
-                if state.plan
-                else (curr_run.route_selected if curr_run else None),
-                started_at=curr_run.started_at if curr_run else datetime.now(timezone.utc),
-                completed_at=datetime.now(timezone.utc),
-                final_status="FAILED",
-                error_message=error_msg,
-            )
-            self.event_store.emit_event(
-                run_id=state.run_id,
-                event_type="RUN_FAILED",
-                node_name=current_node,
-                payload={"error": error_msg, "step_index": step_index},
-            )
+            try:
+                self.engine._current_run = self.repository.save_run(
+                    run_id=state.run_id,
+                    repo_path=state.repo_path,
+                    current_commit=curr_run.current_commit if curr_run else "unknown",
+                    base_commit=curr_run.base_commit if curr_run else "unknown",
+                    branch_name=curr_run.branch_name if curr_run else "unknown",
+                    route_selected=state.plan.route.value
+                    if state.plan
+                    else (curr_run.route_selected if curr_run else None),
+                    started_at=curr_run.started_at if curr_run else datetime.now(timezone.utc),
+                    completed_at=datetime.now(timezone.utc),
+                    final_status="FAILED",
+                    error_message=error_msg,
+                )
+            except Exception:
+                pass
+            try:
+                self.event_store.emit_event(
+                    run_id=state.run_id,
+                    event_type="RUN_FAILED",
+                    node_name=current_node,
+                    payload={"error": error_msg, "step_index": step_index},
+                )
+            except Exception:
+                pass
             raise
 
 

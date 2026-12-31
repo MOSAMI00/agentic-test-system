@@ -108,15 +108,27 @@ def generate_tests_node(
                 state.plan,
                 diff_hunks=state.snapshot.diff_hunks,
                 test_conventions=state.snapshot.test_conventions,
+                project_layout=state.snapshot.project_layout,
+                existing_test_files=state.snapshot.existing_test_files,
             )
         else:
             generated = generation_service.generate(
                 state.plan,
                 test_conventions=state.snapshot.test_conventions,
+                project_layout=state.snapshot.project_layout,
+                existing_test_files=state.snapshot.existing_test_files,
             )
     else:
-        generated = generation_service.generate(state.plan)
-    return state.model_copy(update={"candidates": tuple(generated)})
+        generated = generation_service.generate(
+            state.plan,
+            project_layout=None,
+            existing_test_files=(),
+        )
+    stamped = tuple(
+        c if c.run_id == state.run_id else c.model_copy(update={"run_id": state.run_id})
+        for c in generated
+    )
+    return state.model_copy(update={"candidates": stamped})
 
 
 def validate_candidates_node(

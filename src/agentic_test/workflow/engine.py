@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Dict, Optional, Set, Tuple
 
 from agentic_test.analysis.service import AnalysisService
+from agentic_test.core.redaction import mask_secrets
 from agentic_test.core.state import WorkflowState
 from agentic_test.diagnosis.service import DiagnosisService
 from agentic_test.execution.service import ExecutionService
@@ -203,8 +204,8 @@ class WorkflowEngine:
                     final_status=self._current_run.final_status,
                 )
 
-        elif node_name == "plan_execution_node" and state.plan is not None:
-            if self._current_run is not None:
+        elif node_name == "plan_execution_node":
+            if state.plan is not None and self._current_run is not None:
                 self._current_run = self.repository.save_run(
                     run_id=state.run_id,
                     repo_path=state.repo_path,
@@ -215,6 +216,13 @@ class WorkflowEngine:
                     started_at=self._current_run.started_at,
                     final_status=self._current_run.final_status,
                 )
+            if state.baseline_evidence is not None:
+                base_to_save = (
+                    state.baseline_evidence
+                    if state.baseline_evidence.run_id == state.run_id
+                    else state.baseline_evidence.model_copy(update={"run_id": state.run_id})
+                )
+                self.repository.save_evidence(base_to_save)
 
         elif node_name in ("generate_tests_node", "validate_candidates_node"):
             for candidate in state.candidates:
@@ -250,6 +258,7 @@ class WorkflowEngine:
         Executes the workflow graph starting from ingest_and_analyze_node to terminal completion.
         Maintains run lifecycle in SQLiteRepository and emits telemetry to SQLiteEventStore.
         """
+        self._current_run = None
         if not initial_state.run_id or not initial_state.run_id.strip():
             raise ValueError("initial_state.run_id must be a non-empty string")
 
@@ -352,26 +361,32 @@ class WorkflowEngine:
             return state
 
         except Exception as exc:
-            error_msg = str(exc)
+            error_msg = mask_secrets(str(exc))
             if self._current_run is not None:
-                self._current_run = self.repository.save_run(
+                try:
+                    self._current_run = self.repository.save_run(
+                        run_id=state.run_id,
+                        repo_path=state.repo_path,
+                        current_commit=self._current_run.current_commit,
+                        base_commit=self._current_run.base_commit,
+                        branch_name=self._current_run.branch_name,
+                        route_selected=state.plan.route.value
+                        if state.plan
+                        else self._current_run.route_selected,
+                        started_at=self._current_run.started_at,
+                        completed_at=datetime.now(timezone.utc),
+                        final_status="FAILED",
+                        error_message=error_msg,
+                    )
+                except Exception:
+                    pass
+            try:
+                self.event_store.emit_event(
                     run_id=state.run_id,
-                    repo_path=state.repo_path,
-                    current_commit=self._current_run.current_commit,
-                    base_commit=self._current_run.base_commit,
-                    branch_name=self._current_run.branch_name,
-                    route_selected=state.plan.route.value
-                    if state.plan
-                    else self._current_run.route_selected,
-                    started_at=self._current_run.started_at,
-                    completed_at=datetime.now(timezone.utc),
-                    final_status="FAILED",
-                    error_message=error_msg,
+                    event_type="RUN_FAILED",
+                    node_name=current_node,
+                    payload={"error": error_msg, "step_index": step_index},
                 )
-            self.event_store.emit_event(
-                run_id=state.run_id,
-                event_type="RUN_FAILED",
-                node_name=current_node,
-                payload={"error": error_msg, "step_index": step_index},
-            )
+            except Exception:
+                pass
             raise
