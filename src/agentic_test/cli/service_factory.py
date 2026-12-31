@@ -179,13 +179,15 @@ def default_create_workflow_engine(
 
             if not configured_model:
                 if openrouter_key and not (openai_key or gemini_key or anthropic_key):
-                    configured_model = "openrouter/openai/gpt-4o-mini"
+                    configured_model = "openrouter/deepseek/deepseek-v4-flash"
                 elif gemini_key and not openai_key:
-                    configured_model = "gemini/gemini-3.8-flash"
+                    configured_model = "openrouter/deepseek/deepseek-v4-flash"
                 elif anthropic_key and not openai_key:
                     configured_model = "claude-3-5-sonnet-20241022"
-                else:
+                elif openai_key:
                     configured_model = "gpt-4o-mini"
+                else:
+                    configured_model = "openrouter/deepseek/deepseek-v4-flash"
 
             m = configured_model.lower()
             if m.startswith("openrouter/") or "openrouter" in m:
