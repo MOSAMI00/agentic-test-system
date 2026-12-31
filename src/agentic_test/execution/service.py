@@ -275,6 +275,8 @@ class ExecutionService:
         self._environment_vars = dict(environment_vars or {})
         self._keep_artifacts = keep_artifacts
 
+        # REV-VE-05 (row 29): Per-instance, single-threaded introspection state; not guarded by
+        # _evidence_settings_lock because ExecutionService is used sequentially by one workflow run.
         self._last_summary: Optional[TestRunSummary] = None
         self._last_coverage: Optional[CoverageMetrics] = None
         self._last_evidence: Optional[ExecutionEvidence] = None
