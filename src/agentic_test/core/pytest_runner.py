@@ -292,6 +292,24 @@ class PytestRunner:
                 f"Path traversal ('..') is not permitted in '{field_name}': {raw_str}"
             )
 
+        # CC-EX-02 (Option 2): enforce container-root contract for test targets, ignore_paths,
+        # and cov_source when an absolute path is supplied. Leave cov_config_path and
+        # cov_report_path with basic checks only so existing /tmp/* callers stay intact.
+        if posix_str.startswith("/") and field_name in (
+            "tests_path",
+            "tests_paths",
+            "ignore_paths",
+            "cov_source",
+        ):
+            allowed_roots = ("/workspace/src", "/workspace/tests")
+            if not any(
+                posix_str == root or posix_str.startswith(root + "/")
+                for root in allowed_roots
+            ):
+                raise ValueError(
+                    f"Absolute path for '{field_name}' must reside under /workspace/src or /workspace/tests: {raw_str}"
+                )
+
         return posix_str
 
     @staticmethod
