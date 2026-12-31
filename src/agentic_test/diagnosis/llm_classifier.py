@@ -24,6 +24,7 @@ from agentic_test.core.protocols.llm import (
     SchemaValidationError,
 )
 from agentic_test.core.redaction import mask_secrets
+from agentic_test.core.staging import format_candidate_artifact
 
 DIAGNOSIS_PROMPT_VERSION = "di-wp03-v2"
 DIAGNOSIS_MAX_TOKENS = 2048
@@ -70,14 +71,19 @@ def _assemble_candidate_code(
     candidate: Optional[TestCandidate],
     candidate_code: Optional[str],
 ) -> Optional[str]:
-    """Includes candidate.imports ahead of candidate_code when present and not already included."""
+    """Combines candidate.imports with candidate code while preserving from __future__ ordering."""
     body = candidate_code if candidate_code is not None else (candidate.candidate_code if candidate else None)
     if body is None:
         return None
     if candidate is not None and candidate.imports:
-        missing_imports = [imp for imp in candidate.imports if imp not in body]
-        if missing_imports:
-            return "\n".join(missing_imports) + "\n\n" + body
+        if not body.strip():
+            return body
+        target = (
+            candidate
+            if candidate_code is None
+            else candidate.model_copy(update={"candidate_code": body})
+        )
+        return format_candidate_artifact(target)
     return body
 
 
@@ -135,7 +141,9 @@ class CognitiveLLMClassifier:
     ) -> str:
         """Constructs a bounded, secret-redacted deterministic prompt without file I/O."""
         evidence_parts = []
-        if evidence.traceback:
+        if evidence.traceback and (
+            not evidence.stdout or evidence.traceback not in evidence.stdout
+        ):
             evidence_parts.append(f"Traceback:\n{evidence.traceback}")
         if evidence.stderr:
             evidence_parts.append(f"Stderr:\n{evidence.stderr}")

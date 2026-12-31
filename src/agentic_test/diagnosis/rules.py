@@ -104,7 +104,9 @@ class DeterministicRuleClassifier:
         if "/workspace/tests/" in normalized or normalized.startswith("tests/"):
             return True
         if "/workspace/src/" in normalized or normalized.startswith("src/"):
-            return False
+            # CC-DI-01: nested tests/test directories inside src/ are test paths, not production.
+            parts = normalized.split("/")
+            return any(part in ("tests", "test") for part in parts[:-1])
         if "site-packages" in normalized or "dist-packages" in normalized:
             return False
         parts = normalized.split("/")
@@ -115,9 +117,11 @@ class DeterministicRuleClassifier:
             return True
         return False
 
-    @staticmethod
-    def _is_production_or_site_packages_path(path_str: str) -> bool:
+    @classmethod
+    def _is_production_or_site_packages_path(cls, path_str: str) -> bool:
         """Returns True if path explicitly belongs to production source or installed packages."""
+        if cls._is_test_path(path_str):
+            return False
         normalized = path_str.replace("\\", "/").lower()
         if "site-packages" in normalized or "dist-packages" in normalized:
             return True
