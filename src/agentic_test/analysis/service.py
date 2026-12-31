@@ -47,6 +47,8 @@ class AnalysisService:
         git_service: Optional[GitService] = None,
         analyzer: Optional[CodeAnalyzer] = None,
         test_discovery: Optional[TestDiscovery] = None,
+        *,
+        include_dependencies: bool = False,
     ) -> None:
         """
         Initializes AnalysisService with optional adapter dependencies for testability.
@@ -54,10 +56,12 @@ class AnalysisService:
         :param git_service: Optional GitService adapter.
         :param analyzer: Optional CodeAnalyzer adapter (defaults to PythonASTAnalyzer).
         :param test_discovery: Optional TestDiscovery service.
+        :param include_dependencies: Opt-in flag to populate SymbolContract.dependencies (DI-WP-11).
         """
         self._git_service = git_service
         self._analyzer = analyzer
         self._test_discovery = test_discovery
+        self._include_dependencies = include_dependencies
 
     def analyze(
         self,

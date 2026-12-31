@@ -5,6 +5,7 @@ Adheres strictly to Stage 2 Section 4.3.3 and the Human-Approved Option A decisi
 
 from datetime import datetime, timezone
 from enum import Enum
+import hashlib
 import math
 from pathlib import Path
 from typing import List, Literal, Optional, Tuple
@@ -73,6 +74,16 @@ class SymbolContract(BaseModel):
         default=False,
         description="True for runtime-non-executable declarative stubs (PL-04, OD-04 = A).",
     )
+    symbol_id: str = Field(
+        default="",
+        description="Optional deterministic line-independent symbol identifier (DI-WP-11 / R-08a).",
+    )
+
+
+def compute_symbol_id(file_path: Path, qualified_name: str, symbol_type: SymbolType) -> str:
+    """Computes a deterministic, line-number-independent identifier for a SymbolContract."""
+    payload = f"{file_path.as_posix()}:{symbol_type.value}:{qualified_name}"
+    return "sym-" + hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
 class ProjectLayout(BaseModel):
