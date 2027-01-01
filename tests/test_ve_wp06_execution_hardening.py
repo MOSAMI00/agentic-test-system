@@ -321,8 +321,11 @@ def test_wp06_amend_cleanup_failure_does_not_mask_in_flight_exception(tmp_path: 
     assert any("Staging cleanup failed:" in n and "dir locked" in n for n in notes)
 
 
-def test_wp06_amend_live_mode_with_injected_pipeline_requires_repo_path(tmp_path: Path) -> None:
+def test_wp06_amend_live_mode_with_injected_pipeline_requires_repo_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Live mode fails closed with ConfigurationError when repo_path is None even if pipeline is injected."""
+    monkeypatch.setenv("AGENTIC_TEST_API_KEY", "test-key-not-real")
     mock_mgr = MockSandboxManager()
     setattr(mock_mgr, "_get_client", lambda: type("_C", (), {"ping": lambda self: None})())
     injected_pipeline = MagicMock()

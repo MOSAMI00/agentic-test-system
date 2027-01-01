@@ -474,8 +474,11 @@ def test_wp05_amend_uses_collection_staging_area_instance(tmp_path: Path) -> Non
     assert isinstance(created[0], CollectionStagingArea)
 
 
-def test_wp05_amend_live_mode_requires_repo_path_for_validation_pipeline(tmp_path: Path) -> None:
+def test_wp05_amend_live_mode_requires_repo_path_for_validation_pipeline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Live mode default_create_workflow_engine fails closed when repo_path is None."""
+    monkeypatch.setenv("AGENTIC_TEST_API_KEY", "test-key-not-real")
     mock_mgr = MockSandboxManager()
     setattr(mock_mgr, "_get_client", lambda: type("_C", (), {"ping": lambda self: None})())
     with patch("agentic_test.execution.docker_sandbox.is_docker_sdk_available", return_value=True), patch(

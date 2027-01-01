@@ -6,9 +6,12 @@ Adheres strictly to WBS 1.6.3C.
 from pathlib import Path
 from typing import Generator
 from unittest.mock import MagicMock
+import os
 import git
 import pytest
 from typer.testing import CliRunner
+
+from agentic_test.reporting.exporter import strip_ansi
 
 from agentic_test.cli.app import app
 from agentic_test.cli.service_factory import (
@@ -86,11 +89,41 @@ def test_cli_run_help(runner: CliRunner) -> None:
     """Verifies `run --help` lists required options."""
     result = runner.invoke(app, ["run", "--help"])
     assert result.exit_code == 0
-    assert "--repo" in result.stdout
-    assert "--resume" in result.stdout
-    assert "--db" in result.stdout
-    assert "--bootstrap" in result.stdout
-    assert "--max-targets" in result.stdout
+    plain_output = strip_ansi(result.stdout)
+    assert "--repo" in plain_output
+    assert "--resume" in plain_output
+    assert "--db" in plain_output
+    assert "--bootstrap" in plain_output
+    assert "--max-targets" in plain_output
+
+
+def test_provider_keys_absent_at_test_start() -> None:
+    """Regression test: autouse fixture removes all provider API key env vars and settings keys."""
+    from agentic_test.core.config import settings
+
+    provider_key_env_vars = (
+        "OPENROUTER_API_KEY",
+        "AGENTIC_TEST_OPENROUTER_API_KEY",
+        "AGENTIC_TEST_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "OPENAI_API_KEY",
+        "AGENTIC_TEST_OPENAI_API_KEY",
+        "AGENTIC_TEST_GEMINI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "AGENTIC_TEST_ANTHROPIC_API_KEY",
+    )
+    settings_key_attrs = (
+        "openai_api_key",
+        "gemini_api_key",
+        "anthropic_api_key",
+        "openrouter_api_key",
+    )
+
+    present_env = [var for var in provider_key_env_vars if var in os.environ]
+    assert present_env == [], f"Provider key env vars leaked into test: {present_env}"
+    present_settings = [attr for attr in settings_key_attrs if getattr(settings, attr) is not None]
+    assert present_settings == [], f"Provider key settings leaked into test: {present_settings}"
 
 
 def test_cli_run_missing_args(runner: CliRunner) -> None:
